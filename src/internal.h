@@ -251,7 +251,17 @@ struct OggOpusFile{
      occurs (switching between the float/short APIs, or between the
      stereo/multistream APIs).*/
   int                state_channel_count;
+  /*Set by the stereo output filters while the integer conversion filter
+     runs, so that clamping during the conversion can be attributed to the
+     delivered output (as opposed to the downmix itself).*/
+  int                dm_diag_out_clip;
 #endif
+  /*Whether downmix diagnostics collection is enabled.*/
+  int                dm_diag_enabled;
+  /*Diagnostics for the most recently delivered stereo block.*/
+  OpusDownmixDiag    dm_diag_block;
+  /*Cumulative diagnostics since collection was enabled or last reset.*/
+  OpusDownmixDiagTotals dm_diag_totals;
 };
 
 int op_strncasecmp(const char *_a,const char *_b,int _n);

@@ -125,12 +125,14 @@ extern "C" {
 #  pragma GCC visibility push(default)
 # endif
 
-typedef struct OpusHead          OpusHead;
-typedef struct OpusTags          OpusTags;
-typedef struct OpusPictureTag    OpusPictureTag;
-typedef struct OpusServerInfo    OpusServerInfo;
-typedef struct OpusFileCallbacks OpusFileCallbacks;
-typedef struct OggOpusFile       OggOpusFile;
+typedef struct OpusHead              OpusHead;
+typedef struct OpusTags              OpusTags;
+typedef struct OpusPictureTag        OpusPictureTag;
+typedef struct OpusServerInfo        OpusServerInfo;
+typedef struct OpusFileCallbacks     OpusFileCallbacks;
+typedef struct OggOpusFile           OggOpusFile;
+typedef struct OpusDownmixDiag       OpusDownmixDiag;
+typedef struct OpusDownmixDiagTotals OpusDownmixDiagTotals;
 
 /*Warning attributes for libopusfile functions.*/
 # if OP_GNUC_PREREQ(3,4)
@@ -2136,6 +2138,144 @@ OP_WARN_UNUSED_RESULT int op_read_stereo(OggOpusFile *_of,
                               checks.*/
 OP_WARN_UNUSED_RESULT int op_read_float_stereo(OggOpusFile *_of,
  float *_pcm,int _buf_size) OP_ARG_NONNULL(1);
+
+/**\name Downmix diagnostics
+
+   These functions provide optional diagnostics for the stereo downmix
+    performed by op_read_stereo() and op_read_float_stereo().
+   They are intended for post-production tools that need to know which input
+    channels of multichannel source material contributed to peaks in the
+    stereo mix, and how often the downmix or the subsequent output conversion
+    exceeded the representable range.
+
+   The diagnostics are computed over exactly the same valid audio samples
+    that the corresponding read call delivered to the application.
+   Enabling diagnostics does not change the decoded audio, the read position,
+    or the behavior of any of the read functions: the same samples are
+    returned whether or not collection is enabled.
+   The cumulative statistics are simple per-sample accumulations, so they
+    describe the same source material regardless of the buffer sizes used
+    for the individual read calls, and are only cleared by an explicit
+    op_downmix_diag_reset() (or by re-enabling collection).
+   When diagnostics have not been enabled, all reported values are zero, and
+    every existing call behaves exactly as before.*/
+
+/**The number of input channels tracked by the downmix diagnostics.
+   This matches the maximum channel count supported by the stereo
+    downmix.*/
+#define OP_DOWNMIX_DIAG_NCHANNELS (8)
+
+/**Per-block diagnostics for the stereo downmix performed by op_read_stereo()
+    or op_read_float_stereo().
+   A "block" is the set of samples delivered by a single read call.
+   All level values are normalized so that a full-scale signal has a
+    magnitude of 1.0, regardless of whether the read call delivers float or
+    16-bit integer samples.
+   The channels are described in the decoded channel order of the source
+    material, which is determined by its channel mapping: channel \c i
+    corresponds to output channel \c i of the stream as defined by
+    \a mapping_family and \a mapping (see #OpusHead).*/
+struct OpusDownmixDiag{
+  /**The index of the link this block was decoded from (for chained
+      streams).*/
+  int           link_index;
+  /**The number of channels in the source material for this block.*/
+  int           channel_count;
+  /**The channel mapping family of the source material, as in
+      OpusHead#mapping_family.*/
+  int           mapping_family;
+  /**The channel mapping of the source material, as in OpusHead#mapping.
+     Only the first \a channel_count entries are meaningful.*/
+  unsigned char mapping[OP_DOWNMIX_DIAG_NCHANNELS];
+  /**The number of samples (per channel) in this block.
+     The statistics in this structure describe exactly these samples: the
+      same valid audio that the read call delivered to the caller.*/
+  int           nsamples;
+  /**The peak magnitude of the contribution of each input channel to the
+      left (<code>[ci][0]</code>) and right (<code>[ci][1]</code>) channels
+      of the stereo mix over this block.
+     This is the largest value of
+      <code>|downmix_coefficient*sample|</code> observed for that channel,
+      which identifies which input channels contributed to a peak in the
+      mix.
+     Only the first \a channel_count rows are meaningful.*/
+  float         channel_peak[OP_DOWNMIX_DIAG_NCHANNELS][2];
+  /**The peak magnitude of the stereo downmix itself, before any conversion
+      to the output format, for the left (<code>[0]</code>) and right
+      (<code>[1]</code>) channels.*/
+  float         mix_peak[2];
+  /**The number of samples in this block whose downmixed value exceeded the
+      representable range (a magnitude larger than 1.0) for the left
+      (<code>[0]</code>) and right (<code>[1]</code>) channels.
+     This reflects overload introduced by the downmix itself, before any
+      output format conversion.*/
+  opus_int64    mix_clip_count[2];
+  /**The number of delivered samples in this block that had to be clamped to
+      the representable range of the output format by the conversion
+      performed after the downmix (for example, the dithered float to
+      16-bit integer conversion inside op_read_stereo()), for the left
+      (<code>[0]</code>) and right (<code>[1]</code>) channels.
+     This is always 0 for op_read_float_stereo(), whose output is not
+      clamped.*/
+  opus_int64    output_clip_count[2];
+};
+
+/**Cumulative downmix diagnostics, accumulated over every block read while
+    collection was enabled (since the last op_downmix_diag_reset()).
+   Because the statistics are accumulated per delivered sample, they
+    describe the same source material no matter what buffer sizes the
+    individual read calls used.*/
+struct OpusDownmixDiagTotals{
+  /**The total number of blocks (read calls) accumulated.*/
+  opus_int64 blocks;
+  /**The total number of delivered samples (per channel) accumulated.*/
+  opus_int64 samples;
+  /**The largest per-channel contribution peaks observed over all
+      accumulated blocks (see OpusDownmixDiag#channel_peak).*/
+  float      channel_peak[OP_DOWNMIX_DIAG_NCHANNELS][2];
+  /**The largest downmix peaks observed over all accumulated blocks (see
+      OpusDownmixDiag#mix_peak).*/
+  float      mix_peak[2];
+  /**The total number of samples whose downmixed value exceeded the
+      representable range (see OpusDownmixDiag#mix_clip_count).*/
+  opus_int64 mix_clip_count[2];
+  /**The total number of delivered samples clamped by the output format
+      conversion (see OpusDownmixDiag#output_clip_count).*/
+  opus_int64 output_clip_count[2];
+};
+
+/**Enables or disables the collection of stereo downmix diagnostics.
+   Collection is disabled by default; while disabled, there is no change in
+    the behavior or output of any function.
+   Enabling collection does not alter the decoded audio or the current read
+    position; it only causes subsequent op_read_stereo() and
+    op_read_float_stereo() calls to fill in the statistics retrievable with
+    op_downmix_diag_get().
+   \param _of      The \c OggOpusFile to configure.
+   \param _enabled Non-zero to enable collection, or zero to disable it.
+                   Enabling (re)initializes both the per-block and the
+                    cumulative statistics.
+                   Disabling stops collection; the statistics collected so
+                    far remain available.*/
+void op_downmix_diag_enable(OggOpusFile *_of,int _enabled) OP_ARG_NONNULL(1);
+
+/**Clears the collected downmix diagnostics.
+   Both the per-block and the cumulative statistics are reset to zero.
+   Use this to start a fresh measurement over a new section of the same
+    material (for example, after seeking).
+   \param _of The \c OggOpusFile whose statistics should be cleared.*/
+void op_downmix_diag_reset(OggOpusFile *_of) OP_ARG_NONNULL(1);
+
+/**Retrieves the collected downmix diagnostics.
+   \param      _of      The \c OggOpusFile to query.
+   \param[out] _block   The diagnostics for the most recent block delivered
+                         by op_read_stereo() or op_read_float_stereo(), or
+                         \c NULL if this information is not needed.
+   \param[out] _totals  The cumulative diagnostics over all blocks read
+                         since collection was enabled (or last reset), or
+                         \c NULL if this information is not needed.*/
+void op_downmix_diag_get(const OggOpusFile *_of,
+ OpusDownmixDiag *_block,OpusDownmixDiagTotals *_totals) OP_ARG_NONNULL(1);
 
 /**@}*/
 /**@}*/

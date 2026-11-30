@@ -2984,6 +2984,58 @@ static int op_filter_read_native(OggOpusFile *_of,void *_dst,int _dst_sz,
   return ret;
 }
 
+/*Begin collection of a new per-block downmix diagnostics record.
+  This is called at the start of each stereo read when diagnostics are
+   enabled, and only observes (never modifies) the decode state, so enabling
+   diagnostics changes neither the delivered audio nor the read position.*/
+static void op_dm_diag_begin(OggOpusFile *_of){
+  memset(&_of->dm_diag_block,0,sizeof(_of->dm_diag_block));
+#if !defined(OP_FIXED_POINT)
+  _of->dm_diag_out_clip=0;
+#endif
+}
+
+/*Fill in the channel layout of the block currently being diagnosed from the
+   current link.
+  The channel order (and hence the interpretation of each channel) follows
+   the channel mapping of the source material.*/
+static void op_dm_diag_layout(OggOpusFile *_of,int _nchannels){
+  OpusDownmixDiag *blk;
+  const OpusHead  *head;
+  blk=&_of->dm_diag_block;
+  head=&_of->links[_of->seekable?_of->cur_link:0].head;
+  blk->link_index=_of->cur_link;
+  blk->channel_count=_nchannels;
+  blk->mapping_family=head->mapping_family;
+  memcpy(blk->mapping,head->mapping,sizeof(*head->mapping)*_nchannels);
+}
+
+/*Merge the finished block record into the cumulative totals.
+  The totals are simple per-sample accumulations, so they describe the same
+   source material regardless of the buffer sizes used for the individual
+   reads.*/
+static void op_dm_diag_commit(OggOpusFile *_of){
+  OpusDownmixDiag       *blk;
+  OpusDownmixDiagTotals *tot;
+  int                    ci;
+  int                    lr;
+  blk=&_of->dm_diag_block;
+  tot=&_of->dm_diag_totals;
+  tot->blocks++;
+  tot->samples+=blk->nsamples;
+  for(ci=0;ci<blk->channel_count;ci++){
+    for(lr=0;lr<2;lr++){
+      tot->channel_peak[ci][lr]=
+       OP_MAX(tot->channel_peak[ci][lr],blk->channel_peak[ci][lr]);
+    }
+  }
+  for(lr=0;lr<2;lr++){
+    tot->mix_peak[lr]=OP_MAX(tot->mix_peak[lr],blk->mix_peak[lr]);
+    tot->mix_clip_count[lr]+=blk->mix_clip_count[lr];
+    tot->output_clip_count[lr]+=blk->output_clip_count[lr];
+  }
+}
+
 #if !defined(OP_FIXED_POINT)||!defined(OP_DISABLE_FLOAT_API)
 
 /*Matrices for downmixing from the supported channel counts to stereo.
@@ -3061,14 +3113,110 @@ static const opus_int16 OP_STEREO_DOWNMIX_Q14
   }
 };
 
+/*Accumulate downmix diagnostics for a block of decoded fixed-point samples
+   that is about to be downmixed (or passed through) to stereo.
+  This mirrors the arithmetic of the actual downmix, so the statistics
+   describe exactly the mix that is delivered.
+  _float_mix should be non-zero when the actual downmix is performed in
+   floating point (5 or more channels with the float API), in which case the
+   delivered output is not clamped; otherwise the Q14 fixed-point downmix is
+   mirrored, whose final clamp to 16 bits is both the mix and the output
+   conversion, so clipping is attributed to both.*/
+static void op_dm_diag_accum(OggOpusFile *_of,const opus_int16 *_src,
+ int _nsamples,int _nchannels,int _float_mix){
+  OpusDownmixDiag *blk;
+  int              ci;
+  int              i;
+  if(_nsamples<=0)return;
+  op_dm_diag_layout(_of,_nchannels);
+  blk=&_of->dm_diag_block;
+  blk->nsamples+=_nsamples;
+  for(i=0;i<_nsamples;i++){
+    if(_nchannels>2&&!_float_mix){
+      opus_int32 l;
+      opus_int32 r;
+      l=r=0;
+      for(ci=0;ci<_nchannels;ci++){
+        opus_int32 s;
+        opus_int32 cl;
+        opus_int32 cr;
+        float      acl;
+        float      acr;
+        s=_src[_nchannels*i+ci];
+        cl=OP_STEREO_DOWNMIX_Q14[_nchannels-3][ci][0]*s;
+        cr=OP_STEREO_DOWNMIX_Q14[_nchannels-3][ci][1]*s;
+        l+=cl;
+        r+=cr;
+        acl=(float)(cl<0?-cl:cl)*(1.0F/16384)*(1.0F/32768);
+        acr=(float)(cr<0?-cr:cr)*(1.0F/16384)*(1.0F/32768);
+        blk->channel_peak[ci][0]=OP_MAX(blk->channel_peak[ci][0],acl);
+        blk->channel_peak[ci][1]=OP_MAX(blk->channel_peak[ci][1],acr);
+      }
+      blk->mix_peak[0]=OP_MAX(blk->mix_peak[0],
+       (float)(l<0?-l:l)*(1.0F/16384)*(1.0F/32768));
+      blk->mix_peak[1]=OP_MAX(blk->mix_peak[1],
+       (float)(r<0?-r:r)*(1.0F/16384)*(1.0F/32768));
+      /*The delivered 16-bit values are OP_CLAMP(-32768,l+8192>>14,32767):
+         the clamp is the output conversion, and the overload it hides comes
+         from the mix itself.*/
+      if((l+8192>>14)<-32768||(l+8192>>14)>32767){
+        blk->mix_clip_count[0]++;
+        blk->output_clip_count[0]++;
+      }
+      if((r+8192>>14)<-32768||(r+8192>>14)>32767){
+        blk->mix_clip_count[1]++;
+        blk->output_clip_count[1]++;
+      }
+    }
+    else{
+      float l;
+      float r;
+      l=r=0;
+      for(ci=0;ci<_nchannels;ci++){
+        float s;
+        float cl;
+        float cr;
+        s=(1.0F/32768)*_src[_nchannels*i+ci];
+        if(_nchannels==1)cl=cr=s;
+        else if(_nchannels==2){
+          cl=ci==0?s:0;
+          cr=ci==1?s:0;
+        }
+        else{
+#if !defined(OP_DISABLE_FLOAT_API)
+          cl=OP_STEREO_DOWNMIX[_nchannels-3][ci][0]*s;
+          cr=OP_STEREO_DOWNMIX[_nchannels-3][ci][1]*s;
+#else
+          /*Without the float API the downmix is always done in fixed
+             point, so this case is unreachable.*/
+          cl=cr=0;
+#endif
+        }
+        l+=cl;
+        r+=cr;
+        blk->channel_peak[ci][0]=OP_MAX(blk->channel_peak[ci][0],
+         cl<0?-cl:cl);
+        blk->channel_peak[ci][1]=OP_MAX(blk->channel_peak[ci][1],
+         cr<0?-cr:cr);
+      }
+      blk->mix_peak[0]=OP_MAX(blk->mix_peak[0],l<0?-l:l);
+      blk->mix_peak[1]=OP_MAX(blk->mix_peak[1],r<0?-r:r);
+      if(l<-1.0F||l>1.0F)blk->mix_clip_count[0]++;
+      if(r<-1.0F||r>1.0F)blk->mix_clip_count[1]++;
+    }
+  }
+}
+
 int op_read(OggOpusFile *_of,opus_int16 *_pcm,int _buf_size,int *_li){
   return op_read_native(_of,_pcm,_buf_size,_li);
 }
 
 static int op_stereo_filter(OggOpusFile *_of,void *_dst,int _dst_sz,
  op_sample *_src,int _nsamples,int _nchannels){
-  (void)_of;
   _nsamples=OP_MIN(_nsamples,_dst_sz>>1);
+  /*Collect the diagnostics before the (potentially in-place) downmix
+     overwrites the source samples.*/
+  if(_of->dm_diag_enabled)op_dm_diag_accum(_of,_src,_nsamples,_nchannels,0);
   if(_nchannels==2)memcpy(_dst,_src,_nsamples*2*sizeof(*_src));
   else{
     opus_int16 *dst;
@@ -3099,7 +3247,11 @@ static int op_stereo_filter(OggOpusFile *_of,void *_dst,int _dst_sz,
 }
 
 int op_read_stereo(OggOpusFile *_of,opus_int16 *_pcm,int _buf_size){
-  return op_filter_read_native(_of,_pcm,_buf_size,op_stereo_filter,NULL);
+  int ret;
+  if(_of->dm_diag_enabled)op_dm_diag_begin(_of);
+  ret=op_filter_read_native(_of,_pcm,_buf_size,op_stereo_filter,NULL);
+  if(_of->dm_diag_enabled&&ret>0)op_dm_diag_commit(_of);
+  return ret;
 }
 
 # if !defined(OP_DISABLE_FLOAT_API)
@@ -3127,6 +3279,7 @@ static int op_short2float_stereo_filter(OggOpusFile *_of,
   dst=(float *)_dst;
   _nsamples=OP_MIN(_nsamples,_dst_sz>>1);
   if(_nchannels==1){
+    if(_of->dm_diag_enabled)op_dm_diag_accum(_of,_src,_nsamples,1,0);
     _nsamples=op_short2float_filter(_of,dst,_nsamples,_src,_nsamples,1);
     for(i=_nsamples;i-->0;)dst[2*i+0]=dst[2*i+1]=dst[i];
   }
@@ -3137,11 +3290,15 @@ static int op_short2float_stereo_filter(OggOpusFile *_of,
       _nsamples=op_stereo_filter(_of,_src,_nsamples*2,
        _src,_nsamples,_nchannels);
     }
+    else if(_of->dm_diag_enabled)op_dm_diag_accum(_of,_src,_nsamples,2,0);
     return op_short2float_filter(_of,dst,_dst_sz,_src,_nsamples,2);
   }
   else{
     /*For 5 or more channels, we convert to floats and then downmix (so that we
        don't risk clipping).*/
+    if(_of->dm_diag_enabled){
+      op_dm_diag_accum(_of,_src,_nsamples,_nchannels,1);
+    }
     for(i=0;i<_nsamples;i++){
       float l;
       float r;
@@ -3161,8 +3318,12 @@ static int op_short2float_stereo_filter(OggOpusFile *_of,
 }
 
 int op_read_float_stereo(OggOpusFile *_of,float *_pcm,int _buf_size){
-  return op_filter_read_native(_of,_pcm,_buf_size,
+  int ret;
+  if(_of->dm_diag_enabled)op_dm_diag_begin(_of);
+  ret=op_filter_read_native(_of,_pcm,_buf_size,
    op_short2float_stereo_filter,NULL);
+  if(_of->dm_diag_enabled&&ret>0)op_dm_diag_commit(_of);
+  return ret;
 }
 
 # endif
@@ -3217,13 +3378,74 @@ static const float OP_FCOEF_A[4]={
   0.9030F,0.0116F,-0.5853F,-0.2571F
 };
 
+/*Accumulate downmix diagnostics for a block of decoded float samples that
+   is about to be downmixed (or passed through) to stereo.
+  This uses the same coefficients as the actual downmix, so the statistics
+   describe exactly the mix that is delivered.*/
+static void op_dm_diag_accum(OggOpusFile *_of,const float *_src,
+ int _nsamples,int _nchannels){
+  OpusDownmixDiag *blk;
+  int              ci;
+  int              i;
+  if(_nsamples<=0)return;
+  op_dm_diag_layout(_of,_nchannels);
+  blk=&_of->dm_diag_block;
+  blk->nsamples+=_nsamples;
+  for(i=0;i<_nsamples;i++){
+    float l;
+    float r;
+    l=r=0;
+    for(ci=0;ci<_nchannels;ci++){
+      float s;
+      float cl;
+      float cr;
+      s=_src[_nchannels*i+ci];
+      if(_nchannels==1)cl=cr=s;
+      else if(_nchannels==2){
+        cl=ci==0?s:0;
+        cr=ci==1?s:0;
+      }
+      else{
+        cl=OP_STEREO_DOWNMIX[_nchannels-3][ci][0]*s;
+        cr=OP_STEREO_DOWNMIX[_nchannels-3][ci][1]*s;
+      }
+      l+=cl;
+      r+=cr;
+      blk->channel_peak[ci][0]=OP_MAX(blk->channel_peak[ci][0],cl<0?-cl:cl);
+      blk->channel_peak[ci][1]=OP_MAX(blk->channel_peak[ci][1],cr<0?-cr:cr);
+    }
+    blk->mix_peak[0]=OP_MAX(blk->mix_peak[0],l<0?-l:l);
+    blk->mix_peak[1]=OP_MAX(blk->mix_peak[1],r<0?-r:r);
+    if(l<-1.0F||l>1.0F)blk->mix_clip_count[0]++;
+    if(r<-1.0F||r>1.0F)blk->mix_clip_count[1]++;
+  }
+}
+
+/*Record one delivered sample that had to be clamped to the representable
+   range of the integer output format.
+  _ci is the stereo channel index (0 or 1), or -1 for a mono source that is
+   duplicated into both channels.*/
+static void op_dm_diag_out_clip(OggOpusFile *_of,int _ci){
+  if(_ci<0){
+    _of->dm_diag_block.output_clip_count[0]++;
+    _of->dm_diag_block.output_clip_count[1]++;
+  }
+  else _of->dm_diag_block.output_clip_count[_ci]++;
+}
+
 static int op_float2short_filter(OggOpusFile *_of,void *_dst,int _dst_sz,
  float *_src,int _nsamples,int _nchannels){
   opus_int16 *dst;
+  int         diag_oc;
   int         ci;
   int         i;
   dst=(opus_int16 *)_dst;
   if(OP_UNLIKELY(_nsamples*_nchannels>_dst_sz))_nsamples=_dst_sz/_nchannels;
+  /*This is only set (by the stereo output filters) when downmix diagnostics
+     are being collected, so that clamping in this conversion can be told
+     apart from overload introduced by the downmix itself.*/
+  diag_oc=_of->dm_diag_out_clip;
+  _of->dm_diag_out_clip=0;
 # if defined(OP_SOFT_CLIP)
   if(_of->state_channel_count!=_nchannels){
     for(ci=0;ci<_nchannels;ci++)_of->clip_state[ci]=0;
@@ -3232,7 +3454,12 @@ static int op_float2short_filter(OggOpusFile *_of,void *_dst,int _dst_sz,
 # endif
   if(_of->dither_disabled){
     for(i=0;i<_nchannels*_nsamples;i++){
-      dst[i]=op_float2int(OP_CLAMP(-32768,32768.0F*_src[i],32767));
+      float v;
+      v=32768.0F*_src[i];
+      if(diag_oc&&(v<-32768.0F||v>32767.0F)){
+        op_dm_diag_out_clip(_of,_nchannels==1?-1:i%_nchannels);
+      }
+      dst[i]=op_float2int(OP_CLAMP(-32768,v,32767));
     }
   }
   else{
@@ -3274,6 +3501,9 @@ static int op_float2short_filter(OggOpusFile *_of,void *_dst,int _dst_sz,
         }
         /*Clamp in float out of paranoia that the input will be > 96 dBFS and
            wrap if the integer is clamped.*/
+        if(diag_oc&&(s+r<-32768.0F||s+r>32767.0F)){
+          op_dm_diag_out_clip(_of,_nchannels==1?-1:ci);
+        }
         si=op_float2int(OP_CLAMP(-32768,s+r,32767));
         dst[_nchannels*i+ci]=(opus_int16)si;
         /*Including clipping in the noise shaping is generally disastrous: the
@@ -3305,8 +3535,10 @@ int op_read_float(OggOpusFile *_of,float *_pcm,int _buf_size,int *_li){
 
 static int op_stereo_filter(OggOpusFile *_of,void *_dst,int _dst_sz,
  op_sample *_src,int _nsamples,int _nchannels){
-  (void)_of;
   _nsamples=OP_MIN(_nsamples,_dst_sz>>1);
+  /*Collect the diagnostics before the (potentially in-place) downmix
+     overwrites the source samples.*/
+  if(_of->dm_diag_enabled)op_dm_diag_accum(_of,_src,_nsamples,_nchannels);
   if(_nchannels==2)memcpy(_dst,_src,_nsamples*2*sizeof(*_src));
   else{
     float *dst;
@@ -3339,6 +3571,10 @@ static int op_float2short_stereo_filter(OggOpusFile *_of,
   dst=(opus_int16 *)_dst;
   if(_nchannels==1){
     int i;
+    if(_of->dm_diag_enabled){
+      op_dm_diag_accum(_of,_src,OP_MIN(_nsamples,_dst_sz>>1),1);
+      _of->dm_diag_out_clip=1;
+    }
     _nsamples=op_float2short_filter(_of,dst,_dst_sz>>1,_src,_nsamples,1);
     for(i=_nsamples;i-->0;)dst[2*i+0]=dst[2*i+1]=dst[i];
   }
@@ -3348,19 +3584,50 @@ static int op_float2short_stereo_filter(OggOpusFile *_of,
       _nsamples=op_stereo_filter(_of,_src,_nsamples*2,
        _src,_nsamples,_nchannels);
     }
+    else if(_of->dm_diag_enabled){
+      op_dm_diag_accum(_of,_src,OP_MIN(_nsamples,_dst_sz>>1),2);
+    }
+    if(_of->dm_diag_enabled)_of->dm_diag_out_clip=1;
     _nsamples=op_float2short_filter(_of,dst,_dst_sz,_src,_nsamples,2);
   }
   return _nsamples;
 }
 
 int op_read_stereo(OggOpusFile *_of,opus_int16 *_pcm,int _buf_size){
-  return op_filter_read_native(_of,_pcm,_buf_size,
+  int ret;
+  if(_of->dm_diag_enabled)op_dm_diag_begin(_of);
+  ret=op_filter_read_native(_of,_pcm,_buf_size,
    op_float2short_stereo_filter,NULL);
+  if(_of->dm_diag_enabled&&ret>0)op_dm_diag_commit(_of);
+  return ret;
 }
 
 int op_read_float_stereo(OggOpusFile *_of,float *_pcm,int _buf_size){
+  int ret;
   _of->state_channel_count=0;
-  return op_filter_read_native(_of,_pcm,_buf_size,op_stereo_filter,NULL);
+  if(_of->dm_diag_enabled)op_dm_diag_begin(_of);
+  ret=op_filter_read_native(_of,_pcm,_buf_size,op_stereo_filter,NULL);
+  if(_of->dm_diag_enabled&&ret>0)op_dm_diag_commit(_of);
+  return ret;
 }
 
 #endif
+
+void op_downmix_diag_enable(OggOpusFile *_of,int _enabled){
+  _of->dm_diag_enabled=_enabled!=0;
+  if(_enabled)op_downmix_diag_reset(_of);
+}
+
+void op_downmix_diag_reset(OggOpusFile *_of){
+  memset(&_of->dm_diag_block,0,sizeof(_of->dm_diag_block));
+  memset(&_of->dm_diag_totals,0,sizeof(_of->dm_diag_totals));
+#if !defined(OP_FIXED_POINT)
+  _of->dm_diag_out_clip=0;
+#endif
+}
+
+void op_downmix_diag_get(const OggOpusFile *_of,
+ OpusDownmixDiag *_block,OpusDownmixDiagTotals *_totals){
+  if(_block!=NULL)*_block=_of->dm_diag_block;
+  if(_totals!=NULL)*_totals=_of->dm_diag_totals;
+}
