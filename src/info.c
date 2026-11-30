@@ -789,3 +789,84 @@ void opus_picture_tag_clear(OpusPictureTag *_pic){
   _ogg_free(_pic->mime_type);
   _ogg_free(_pic->data);
 }
+
+void opus_cover_art_init(OpusCoverArt *_cover){
+  memset(_cover,0,sizeof(*_cover));
+  _cover->tag_index=-1;
+  _cover->format=OP_PIC_FORMAT_UNKNOWN;
+}
+
+void opus_cover_art_clear(OpusCoverArt *_cover){
+  _ogg_free(_cover->data);
+}
+
+/*Return non-zero if the candidate picture _pic is a better cover choice than
+   the current best _best.
+  Front covers are preferred over everything else; within the same preference
+   class, the image with the largest actual pixel area wins.
+  Ties are not broken here: since candidates are examined in tag order, a
+   strict improvement is required to replace the current best, which preserves
+   the order of appearance.*/
+static int op_cover_art_is_better(const OpusPictureTag *_pic,
+ const OpusPictureTag *_best){
+  opus_uint64 area;
+  opus_uint64 best_area;
+  int         front;
+  int         best_front;
+  front=_pic->type==3;
+  best_front=_best->type==3;
+  if(front!=best_front)return front;
+  area=(opus_uint64)_pic->width*_pic->height;
+  best_area=(opus_uint64)_best->width*_best->height;
+  return area>best_area;
+}
+
+int opus_tags_select_cover_art(OpusCoverArt *_cover,const OpusTags *_tags){
+  OpusPictureTag  best;
+  OpusPictureTag  pic;
+  int             best_index;
+  int             have_best;
+  int             ncomments;
+  int             ci;
+  have_best=0;
+  best_index=-1;
+  ncomments=_tags->comments;
+  for(ci=0;ci<ncomments;ci++){
+    int ret;
+    if(opus_tagncompare("METADATA_BLOCK_PICTURE",22,
+     _tags->user_comments[ci])!=0){
+      continue;
+    }
+    ret=opus_picture_tag_parse(&pic,_tags->user_comments[ci]);
+    /*A corrupt tag is skipped without affecting the eligibility of any other
+       picture.*/
+    if(ret<0)continue;
+    /*Only embedded images with a verified format are eligible.
+      URL references and unverifiable data remain mere declarations and are
+       never reported as images we actually hold.*/
+    if(pic.format==OP_PIC_FORMAT_JPEG||pic.format==OP_PIC_FORMAT_PNG
+     ||pic.format==OP_PIC_FORMAT_GIF){
+      if(!have_best||op_cover_art_is_better(&pic,&best)){
+        if(have_best)opus_picture_tag_clear(&best);
+        best=pic;
+        best_index=ci;
+        have_best=1;
+        continue;
+      }
+    }
+    opus_picture_tag_clear(&pic);
+  }
+  if(!have_best)return OP_FALSE;
+  /*Hand over the image data: the caller now owns it independently of
+     _tags.*/
+  _cover->tag_index=best_index;
+  _cover->type=best.type;
+  _cover->format=best.format;
+  _cover->width=best.width;
+  _cover->height=best.height;
+  _cover->data_length=best.data_length;
+  _cover->data=best.data;
+  best.data=NULL;
+  opus_picture_tag_clear(&best);
+  return 0;
+}

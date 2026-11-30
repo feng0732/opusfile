@@ -128,6 +128,7 @@ extern "C" {
 typedef struct OpusHead          OpusHead;
 typedef struct OpusTags          OpusTags;
 typedef struct OpusPictureTag    OpusPictureTag;
+typedef struct OpusCoverArt      OpusCoverArt;
 typedef struct OpusServerInfo    OpusServerInfo;
 typedef struct OpusFileCallbacks OpusFileCallbacks;
 typedef struct OggOpusFile       OggOpusFile;
@@ -389,6 +390,47 @@ struct OpusPictureTag{
      <li>#OP_PIC_FORMAT_GIF.</li>
      </ul>*/
   int            format;
+};
+
+/**A cover image selected from the METADATA_BLOCK_PICTURE tags of a stream.
+   This is filled in by opus_tags_select_cover_art() and holds everything a
+    player needs to display the selected image directly, along with the
+    information needed to identify the declaration it came from.*/
+struct OpusCoverArt{
+  /**The index of the comment in OpusTags#user_comments whose
+      METADATA_BLOCK_PICTURE tag this image was selected from.
+     This allows the application to state exactly which declaration produced
+      the image, and to retrieve the full declared information (MIME type,
+      description, etc.) for that declaration by passing
+      <code>user_comments[tag_index]</code> to opus_picture_tag_parse().*/
+  int            tag_index;
+  /**The picture type declared by the source tag, using the same numbering as
+      OpusPictureTag#type.*/
+  opus_int32     type;
+  /**The verified format of the image data.
+     This is always one of
+     <ul>
+     <li>#OP_PIC_FORMAT_JPEG,</li>
+     <li>#OP_PIC_FORMAT_PNG, or</li>
+     <li>#OP_PIC_FORMAT_GIF.</li>
+     </ul>
+     Only embedded images whose contents matched the magic signature of a
+      recognized format are eligible for selection, so this is never
+      #OP_PIC_FORMAT_UNKNOWN or #OP_PIC_FORMAT_URL.*/
+  int            format;
+  /**The width of the image in pixels, as extracted from the image data
+      itself (or 0 if it could not be determined).*/
+  opus_uint32    width;
+  /**The height of the image in pixels, as extracted from the image data
+      itself (or 0 if it could not be determined).*/
+  opus_uint32    height;
+  /**The length of #data in bytes.*/
+  opus_uint32    data_length;
+  /**The image data.
+     This buffer is owned by this structure: it remains valid after the
+      #OpusTags it was selected from has been cleared, and is released by
+      opus_cover_art_clear().*/
+  unsigned char *data;
 };
 
 /**\name Functions for manipulating header data
@@ -670,6 +712,56 @@ void opus_picture_tag_init(OpusPictureTag *_pic) OP_ARG_NONNULL(1);
    It will free all memory used by the structure members.
    \param _pic The #OpusPictureTag structure to clear.*/
 void opus_picture_tag_clear(OpusPictureTag *_pic) OP_ARG_NONNULL(1);
+
+/**Selects a cover image from the METADATA_BLOCK_PICTURE tags in an #OpusTags
+    structure.
+   This examines every METADATA_BLOCK_PICTURE tag in order and picks the most
+    suitable embedded image for use as cover art, as follows:
+   <ul>
+   <li>Only tags that parse successfully and contain an embedded image whose
+        contents match a recognized format (JPEG, PNG, or GIF) are eligible.
+       Tags whose data is an external URL reference
+        (#OP_PIC_FORMAT_URL) or whose image data cannot be verified
+        (#OP_PIC_FORMAT_UNKNOWN) are never selected: they remain available as
+        mere declarations via opus_picture_tag_parse(), but are not reported
+        here as if their image data were already in hand.</li>
+   <li>A tag that fails to parse is simply skipped, and does not affect the
+        eligibility of the pictures declared by any other tags.</li>
+   <li>An eligible front cover (picture type 3) is preferred over any other
+        eligible image.</li>
+   <li>Among images of the same preference class, the one with the largest
+        actual pixel area (width times height, as extracted from the image
+        data itself) is selected.</li>
+   <li>Ties are broken in favor of the tag that appears earliest in \a _tags.
+       </li>
+   </ul>
+   On success, the returned #OpusCoverArt contains an independently owned copy
+    of the image data, its verified format and actual dimensions, and the
+    index of the tag it was selected from, so the application can state which
+    declaration produced the image.
+   \param[out] _cover Returns the selected cover image.
+                      The contents of this structure are left unmodified on
+                       failure.
+   \param      _tags  An initialized #OpusTags structure, e.g., as returned
+                       by op_tags().
+   \return 0 on success, or a negative value on error.
+   \retval #OP_FALSE  There was no eligible embedded image in the given tags.
+   \retval #OP_EFAULT There was not enough memory to copy the image data.*/
+OP_WARN_UNUSED_RESULT int opus_tags_select_cover_art(OpusCoverArt *_cover,
+ const OpusTags *_tags) OP_ARG_NONNULL(1) OP_ARG_NONNULL(2);
+
+/**Initializes an #OpusCoverArt structure.
+   This should be called on a freshly allocated #OpusCoverArt structure before
+    attempting to use it.
+   \param _cover The #OpusCoverArt structure to initialize.*/
+void opus_cover_art_init(OpusCoverArt *_cover) OP_ARG_NONNULL(1);
+
+/**Clears the #OpusCoverArt structure.
+   This should be called on an #OpusCoverArt structure after it is no longer
+    needed.
+   It will free all memory used by the structure members.
+   \param _cover The #OpusCoverArt structure to clear.*/
+void opus_cover_art_clear(OpusCoverArt *_cover) OP_ARG_NONNULL(1);
 
 /**@}*/
 
