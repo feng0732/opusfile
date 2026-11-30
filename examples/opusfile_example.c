@@ -94,6 +94,75 @@ static void print_size(FILE *_fp,opus_int64 _nbytes,int _metric,
   else fprintf(_fp,"%li%s%c",(long)val,_spacer,SUFFIXES[shift]);
 }
 
+static const char *gain_source_name(int _source){
+  switch(_source){
+    case OP_GAIN_SOURCE_HEADER:return "ID header output_gain";
+    case OP_GAIN_SOURCE_ALBUM:return "R128_ALBUM_GAIN";
+    case OP_GAIN_SOURCE_TRACK:return "R128_TRACK_GAIN";
+    case OP_GAIN_SOURCE_NONE:return "none (absolute gain)";
+    default:return "unknown";
+  }
+}
+
+static const char *gain_reason_name(int _reason){
+  switch(_reason){
+    case OP_GAIN_REASON_OK:return "selected";
+    case OP_GAIN_REASON_NOT_AN_INTEGER:return "not an integer";
+    case OP_GAIN_REASON_TRAILING:return "trailing non-numeric characters";
+    case OP_GAIN_REASON_OUT_OF_RANGE:return "out of 16-bit range";
+    case OP_GAIN_REASON_ABSENT:return "no such tag present";
+    case OP_GAIN_REASON_NONE_VALID:return "present but no valid value";
+    case OP_GAIN_REASON_WRONG_TYPE:return "valid, but not the selected type";
+    case OP_GAIN_REASON_UNAVAILABLE:return "selected type had no valid value";
+    case OP_GAIN_REASON_ABSOLUTE:return "bypassed by absolute gain";
+    case OP_GAIN_REASON_HEADER_ONLY:return "not used in header-gain mode";
+    default:return "unknown";
+  }
+}
+
+/*Explain, in human-readable terms, exactly which gain is applied to this link
+   and which comment (if any) it came from, without changing any state.*/
+static void print_gain_report(FILE *_fp,OggOpusFile *_of,int _li){
+  OpusPlaybackGainInfo info;
+  const OpusTags       *tags;
+  int                  ret;
+  int                  ci;
+  ret=op_get_gain_info(_of,_li,&info);
+  if(ret<0){
+    fprintf(_fp,"  Gain information unavailable (error %i)\n",ret);
+    return;
+  }
+  tags=op_tags(_of,_li);
+  fprintf(_fp,"  Playback gain: %i/256 dB (source: %s",
+   info.playback_gain_q8,gain_source_name(info.tag_gain_source));
+  if(info.tag_gain_index>=0)fprintf(_fp,", comment #%i",info.tag_gain_index);
+  fprintf(_fp,")\n");
+  fprintf(_fp,"    header gain=%i, tag gain=%i, user offset=%li\n",
+   info.header_gain_q8,info.tag_gain_q8,(long)info.gain_offset_q8);
+  fprintf(_fp,"    album: %s; track: %s\n",
+   gain_reason_name(info.album_reason),gain_reason_name(info.track_reason));
+  /*List every raw gain declaration so the user can see both the one used and
+     the ones rejected, in the original order with the original bytes.*/
+  for(ci=0;ci<info.provenance.ncomments;ci++){
+    const OpusGainCommentInfo *gc;
+    const char                *name;
+    gc=&info.provenance.comments[ci];
+    name=gc->category==OP_GAIN_SOURCE_ALBUM?
+     "R128_ALBUM_GAIN":"R128_TRACK_GAIN";
+    fprintf(_fp,"    [%i] %s (comment #%i, %i bytes): %s",
+     ci,name,gc->comment_index,gc->comment_length,
+     gain_reason_name(gc->reason));
+    if(gc->reason==OP_GAIN_REASON_OK)fprintf(_fp," (%i)",gc->gain_q8);
+    if(gc->comment_index>=0&&gc->comment_index<tags->comments
+     &&tags->comment_lengths[gc->comment_index]>0
+     &&strchr(gc->comment,'=')!=NULL){
+      fprintf(_fp," \"%s\"",strchr(gc->comment,'=')+1);
+    }
+    fprintf(_fp,"\n");
+  }
+  op_gain_info_clear(&info);
+}
+
 static void put_le32(unsigned char *_dst,opus_uint32 _x){
   _dst[0]=(unsigned char)(_x&0xFF);
   _dst[1]=(unsigned char)(_x>>8&0xFF);
@@ -317,6 +386,7 @@ int main(int _argc,const char **_argv){
           fprintf(stderr,"<%u bytes of unknown binary metadata>\n",
            binary_suffix_len);
         }
+        print_gain_report(stderr,of,li);
         fprintf(stderr,"\n");
         if(!op_seekable(of)){
           pcm_offset=op_pcm_tell(of)-ret;

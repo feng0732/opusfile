@@ -1839,6 +1839,310 @@ void op_set_decode_callback(OggOpusFile *_of,
 int op_set_gain_offset(OggOpusFile *_of,
  int _gain_type,opus_int32 _gain_offset_q8) OP_ARG_NONNULL(1);
 
+/**\name Gain source provenance
+
+   The functions and structures in this section explain <em>where</em> the
+    gain that <tt>libopusfile</tt> applies during playback actually comes from.
+   A single file may contain several gain declarations: a gain in the ID
+    header, and any number of <code>R128_ALBUM_GAIN</code> and
+    <code>R128_TRACK_GAIN</code> comments in the comment header.
+   Only one of these declarations is actually used to compute the gain of the
+    decoded output, and these routines report both the one that was selected
+    and the reasons the others were not.
+
+   The report deliberately keeps three separate stages distinct:
+   - The <b>raw declarations</b>, as they appear in the comment header.
+     The original bytes and the order in which the comments occur are preserved
+     exactly, including any embedded NULs (see OpusTags#comment_lengths) and
+     any non-textual binary suffix (see opus_tags_get_binary_suffix()).
+   - The <b>parsed results</b>, i.e., which of those declarations actually
+     contain a valid signed 16-bit decimal gain, and the value that was parsed
+     from each.
+   - The <b>final decode gain</b>, i.e., the single value that is handed to the
+     decoder, after combining the selected declaration with the header gain and
+     any application-supplied offset, and clamping the result to the legal
+     range.
+
+   Querying this information never modifies the tags, the decoder state, or any
+     buffered output, so it has no effect on the results of later decoding.*/
+/**@{*/
+
+/**\name Gain sources
+
+   Identifies which declaration supplied the gain that is actually applied to
+    the decoded output.*/
+/**@{*/
+
+/**No gain declaration is in effect.
+   This is reported when the gain is taken over completely by an application
+    via #OP_ABSOLUTE_GAIN, so that neither the header gain nor any tag gain
+    contributes to the result.*/
+#define OP_GAIN_SOURCE_NONE     (4000)
+
+/**The gain comes from the <code>output_gain</code> field of the ID header.*/
+#define OP_GAIN_SOURCE_HEADER   (4001)
+
+/**The gain comes from an <code>R128_ALBUM_GAIN</code> comment, applied in
+    addition to the header gain.*/
+#define OP_GAIN_SOURCE_ALBUM    (4002)
+
+/**The gain comes from an <code>R128_TRACK_GAIN</code> comment, applied in
+    addition to the header gain.*/
+#define OP_GAIN_SOURCE_TRACK    (4003)
+
+/**@}*/
+
+/**\name Gain rejection reasons
+
+   Explains why a particular gain declaration, or an entire category of
+    declarations, did not supply the gain used for playback.
+   The first group of values is stored per comment; the remaining values are
+    used to summarize the status of a whole category (all the album comments or
+    all the track comments).*/
+/**@{*/
+
+/**The comment contained a valid signed 16-bit decimal integer and was accepted.
+   For the first valid comment of the selected category, this is the one that
+    supplied the gain.*/
+#define OP_GAIN_REASON_OK             (4010)
+
+/**The comment's value did not contain a decimal integer: after the optional
+    sign, a non-numeric character was reached before any digit.
+   Note that an empty value, or one containing only a sign, is accepted as a
+    gain of zero, exactly as by opus_tags_get_track_gain() and
+    opus_tags_get_album_gain(), and so is reported as #OP_GAIN_REASON_OK rather
+    than this reason.*/
+#define OP_GAIN_REASON_NOT_AN_INTEGER (4011)
+
+/**The comment's value began with a valid integer but had extra, non-numeric
+    characters after it, and so was not a single integer.*/
+#define OP_GAIN_REASON_TRAILING       (4012)
+
+/**The comment's value was an integer outside the signed 16-bit range
+    [-32768,32767].*/
+#define OP_GAIN_REASON_OUT_OF_RANGE   (4013)
+
+/**There were no comments of this category present in the comment header.*/
+#define OP_GAIN_REASON_ABSENT         (4014)
+
+/**The category contained comments, but none of them held a valid gain, so the
+    category could not supply a value.
+   Inspect the per-comment #OpusGainCommentInfo entries for the specific reason
+    each one was rejected.*/
+#define OP_GAIN_REASON_NONE_VALID     (4015)
+
+/**A valid gain was available from this category, but the playback path was not
+    configured to use it (e.g., an album gain exists while the player is using
+    the track gain).*/
+#define OP_GAIN_REASON_WRONG_TYPE     (4016)
+
+/**The playback path was configured to use this category, but the file did not
+    provide a valid gain for it, so the missing gain was treated as zero.
+   The header gain (if any) was still applied.*/
+#define OP_GAIN_REASON_UNAVAILABLE    (4017)
+
+/**The application selected #OP_ABSOLUTE_GAIN, so the header and tag gains were
+    deliberately bypassed.*/
+#define OP_GAIN_REASON_ABSOLUTE       (4018)
+
+/**The application selected #OP_HEADER_GAIN, so no tag gain is ever applied.*/
+#define OP_GAIN_REASON_HEADER_ONLY    (4019)
+
+/**@}*/
+
+/**A description of a single <code>R128_ALBUM_GAIN</code> or
+    <code>R128_TRACK_GAIN</code> comment found in an #OpusTags structure.
+
+   The #comment, #comment_length, and #comment_index fields describe the raw
+    declaration exactly as it appears in the comment header.
+   The remaining fields describe the result of attempting to parse that
+    declaration as a gain value.*/
+typedef struct OpusGainCommentInfo{
+  /**The category this comment belongs to: either #OP_GAIN_SOURCE_ALBUM or
+      #OP_GAIN_SOURCE_TRACK.*/
+  int                 category;
+  /**The zero-based index of this comment among <em>all</em> the comments in the
+      #OpusTags structure (the same index used to index
+      #OpusTags.user_comments and #OpusTags.comment_lengths).
+     This uniquely identifies the comment and preserves its original ordering
+      relative to every other comment.*/
+  int                 comment_index;
+  /**A pointer to the complete, original "TAG=value" comment bytes, including
+      the tag name and the '=' separator.
+     This points directly into the #OpusTags structure and must not be modified
+      or freed by the application; it remains valid only while the underlying
+      #OpusTags structure does.
+     The bytes are returned verbatim, including any embedded NUL characters.*/
+  const char         *comment;
+  /**The number of bytes in #comment, exactly as stored in
+      #OpusTags.comment_lengths.*/
+  int                 comment_length;
+  /**The parsed gain, in 1/256ths of a dB, if #reason is #OP_GAIN_REASON_OK.
+     The value is undefined for any other reason.*/
+  int                 gain_q8;
+  /**Why this comment did or did not yield a usable gain: one of
+      #OP_GAIN_REASON_OK, #OP_GAIN_REASON_NOT_AN_INTEGER,
+      #OP_GAIN_REASON_TRAILING, or #OP_GAIN_REASON_OUT_OF_RANGE.*/
+  int                 reason;
+} OpusGainCommentInfo;
+
+/**A report describing every raw gain declaration found in a set of tags,
+    together with the first valid album and track gains derived from them.
+
+   This structure only reports what is <em>declared</em> in the tags.
+   It does not know which declaration the playback path will actually use; for
+    that, see op_get_gain_info().
+
+   The pointers stored in #comments reference memory owned by the #OpusTags
+    structure that was queried, while the #comments array itself is owned by
+    this structure and must be released with opus_gain_provenance_clear().*/
+typedef struct OpusGainProvenance{
+  /**Every <code>R128_ALBUM_GAIN</code> and <code>R128_TRACK_GAIN</code>
+      comment, in the order in which they appear in the tags.
+     This may be <code>NULL</code> if #ncomments is zero or if a memory
+      allocation failed.*/
+  OpusGainCommentInfo *comments;
+  /**The number of entries in #comments.*/
+  int                  ncomments;
+  /**The first valid album gain, in 1/256ths of a dB, or zero if there was
+      none.
+     This is the exact value opus_tags_get_album_gain() would return.*/
+  int                  album_gain_q8;
+  /**The source of #album_gain_q8: #OP_GAIN_SOURCE_ALBUM if a valid album gain
+      was present, or #OP_GAIN_SOURCE_NONE if there was none.*/
+  int                  album_gain_source;
+  /**The index, within #comments, of the comment that supplied
+      #album_gain_q8, or -1 if there was no valid album gain.*/
+  int                  album_gain_index;
+  /**The first valid track gain, in 1/256ths of a dB, or zero if there was
+      none.
+     This is the exact value opus_tags_get_track_gain() would return.*/
+  int                  track_gain_q8;
+  /**The source of #track_gain_q8: #OP_GAIN_SOURCE_TRACK if a valid track gain
+      was present, or #OP_GAIN_SOURCE_NONE if there was none.*/
+  int                  track_gain_source;
+  /**The index, within #comments, of the comment that supplied
+      #track_gain_q8, or -1 if there was no valid track gain.*/
+  int                  track_gain_index;
+  /**Why the album category did not provide a usable gain, or
+      #OP_GAIN_REASON_OK if a valid album gain is available.*/
+  int                  album_reason;
+  /**Why the track category did not provide a usable gain, or
+      #OP_GAIN_REASON_OK if a valid track gain is available.*/
+  int                  track_reason;
+} OpusGainProvenance;
+
+/**Reports every raw gain declaration found in a set of tags.
+   This examines the <code>R128_ALBUM_GAIN</code> and
+    <code>R128_TRACK_GAIN</code> comments in the same order, and with the exact
+    same validity rules, as opus_tags_get_album_gain() and
+    opus_tags_get_track_gain().
+   The original comment bytes, including any embedded NULs, are referenced
+    unchanged; non-textual content elsewhere in the tags (such as the binary
+    suffix) is untouched and remains available through
+    opus_tags_get_binary_suffix().
+   This function does not modify \a _tags, and calling it has no effect on any
+    gain applied during playback.
+   \param      _tags An initialized #OpusTags structure.
+   \param[out] _prov An uninitialized #OpusGainProvenance structure.
+                     On success this is filled with the report.
+                     On error, any resources it held are released and its
+                      contents are zeroed.
+   \return 0 on success, or a negative value on error.
+   \retval #OP_EFAULT An internal memory allocation failed.*/
+int opus_gain_provenance_query(const OpusTags *_tags,
+ OpusGainProvenance *_prov) OP_ARG_NONNULL(1) OP_ARG_NONNULL(2);
+
+/**Releases the storage owned by an #OpusGainProvenance structure.
+   This frees the #OpusGainCommentInfo array, but not the #OpusTags structure
+    or the comment bytes it references, which are owned by the caller.
+   After this call the structure is zeroed and may be reused or discarded.
+   \param _prov The structure whose storage should be released.
+                This may be <code>NULL</code>, in which case the call does
+                 nothing.*/
+void opus_gain_provenance_clear(OpusGainProvenance *_prov);
+
+/**A report describing the gain actually applied to the decoded output of a
+    link, and where each of its components came from.
+
+   The playback gain is computed exactly as it is for decoding, so
+    #playback_gain_q8 is the value that is handed to the decoder at the time of
+    the query.
+   The separate tag-level #OpusGainProvenance is also provided, so that the
+    raw declarations and the reasons individual comments were rejected can be
+    inspected alongside the final decision.*/
+typedef struct OpusPlaybackGainInfo{
+  /**The type of gain currently configured for playback, as set by
+      op_set_gain_offset(): one of #OP_HEADER_GAIN, #OP_ALBUM_GAIN,
+      #OP_TRACK_GAIN, or #OP_ABSOLUTE_GAIN.*/
+  int                  gain_type;
+  /**Which declaration supplied the tag/portion of the gain used for playback:
+      one of #OP_GAIN_SOURCE_HEADER, #OP_GAIN_SOURCE_ALBUM,
+      #OP_GAIN_SOURCE_TRACK, or #OP_GAIN_SOURCE_NONE.*/
+  int                  tag_gain_source;
+  /**The gain parsed from the selected tag, in 1/256ths of a dB, or zero if no
+      tag gain is being used (or the selected tag was absent).*/
+  int                  tag_gain_q8;
+  /**The index, within #provenance.comments, of the comment that supplied the
+      selected tag gain, or -1 if no tag comment supplied it.*/
+  int                  tag_gain_index;
+  /**The <code>output_gain</code> from the ID header, in 1/256ths of a dB.*/
+  int                  header_gain_q8;
+  /**The application-supplied offset added on top of the header and/or tag
+      gains, in 1/256ths of a dB, as clamped by op_set_gain_offset().
+     For #OP_ABSOLUTE_GAIN this is the entire gain.*/
+  opus_int32           gain_offset_q8;
+  /**The final gain applied to the decoded output, in 1/256ths of a dB,
+      clamped to the signed 16-bit range [-32768,32767].
+     This is the exact value passed to the decoder.*/
+  int                  playback_gain_q8;
+  /**Why the album category did not supply the playback gain, or
+      #OP_GAIN_REASON_OK if it did.*/
+  int                  album_reason;
+  /**Why the track category did not supply the playback gain, or
+      #OP_GAIN_REASON_OK if it did.*/
+  int                  track_reason;
+  /**The full, tag-level provenance report for this link.
+     Its storage is owned by this structure and must be released with
+      op_gain_info_clear().*/
+  OpusGainProvenance   provenance;
+} OpusPlaybackGainInfo;
+
+/**Reports the gain actually used when decoding a link, and the origin of every
+    gain declaration that could have contributed to it.
+   This computes its result with the exact same logic used to configure the
+    decoder during normal playback (see op_set_gain_offset()), so the reported
+    #OpusPlaybackGainInfo.playback_gain_q8 matches the gain that is, or will be,
+    applied to the decoded samples.
+   It is a pure query: it does not change the configured gain, the tags, or any
+    buffered or future decoding results.
+   \param      _of   The \c OggOpusFile to query.
+   \param      _li   The index of the link whose gain should be reported.
+                     Use a negative number for the current link.
+                     For an unseekable stream the index is ignored and the
+                      current (only) link is used.
+   \param[out] _info An uninitialized #OpusPlaybackGainInfo structure.
+                     On success this is filled with the report.
+                     On error, any resources it held are released and its
+                      contents are zeroed.
+   \return 0 on success, or a negative value on error.
+   \retval #OP_EINVAL The stream is not open far enough to have tags, or the
+                      link index was invalid.
+   \retval #OP_EFAULT An internal memory allocation failed.*/
+int op_get_gain_info(const OggOpusFile *_of,int _li,
+ OpusPlaybackGainInfo *_info) OP_ARG_NONNULL(1) OP_ARG_NONNULL(3);
+
+/**Releases the storage owned by an #OpusPlaybackGainInfo structure.
+   This frees the nested tag-level report, but not the \c OggOpusFile or any of
+    its tag data, which is owned by the caller.
+   After this call the structure is zeroed and may be reused or discarded.
+   \param _info The structure whose storage should be released.
+                This may be <code>NULL</code>, in which case the call does
+                 nothing.*/
+void op_gain_info_clear(OpusPlaybackGainInfo *_info);
+
+/**@}*/
+
 /**Sets whether or not dithering is enabled for 16-bit decoding.
    By default, when <tt>libopusfile</tt> is compiled to use floating-point
     internally, calling op_read() or op_read_stereo() will first decode to

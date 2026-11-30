@@ -2767,6 +2767,102 @@ int op_set_gain_offset(OggOpusFile *_of,
   return 0;
 }
 
+void op_gain_info_clear(OpusPlaybackGainInfo *_info){
+  if(_info!=NULL){
+    opus_gain_provenance_clear(&_info->provenance);
+    memset(_info,0,sizeof(*_info));
+  }
+}
+
+int op_get_gain_info(const OggOpusFile *_of,int _li,
+ OpusPlaybackGainInfo *_info){
+  const OpusTags         *tags;
+  const OpusHead         *head;
+  const OpusGainProvenance *prov;
+  int                     li;
+  int                     ret;
+  memset(_info,0,sizeof(*_info));
+  /*On an unseekable stream the tags may not yet be available before the first
+     link has been set up; mirror the conditions under which op_tags() can
+     return a result.*/
+  if(OP_UNLIKELY(_of->ready_state<OP_PARTOPEN))return OP_EINVAL;
+  if(!_of->seekable){
+    if(OP_UNLIKELY(_of->ready_state<OP_STREAMSET
+     &&_of->ready_state!=OP_PARTOPEN))return OP_EINVAL;
+    li=0;
+  }
+  else{
+    if(OP_UNLIKELY(_li>=_of->nlinks))return OP_EINVAL;
+    li=_li<0?(_of->ready_state>=OP_STREAMSET?_of->cur_link:0):_li;
+  }
+  tags=&_of->links[li].tags;
+  head=&_of->links[li].head;
+  ret=opus_gain_provenance_query(tags,&_info->provenance);
+  if(OP_UNLIKELY(ret<0)){
+    op_gain_info_clear(_info);
+    return ret;
+  }
+  prov=&_info->provenance;
+  _info->gain_type=_of->gain_type;
+  _info->header_gain_q8=head->output_gain;
+  /*The stored offset has already been clamped by op_set_gain_offset().*/
+  _info->gain_offset_q8=_of->gain_offset_q8;
+  _info->tag_gain_source=OP_GAIN_SOURCE_NONE;
+  _info->tag_gain_q8=0;
+  _info->tag_gain_index=-1;
+  /*Start from the application offset and add exactly the same components that
+     op_update_gain() adds, so the reported gain can never drift from the gain
+     handed to the decoder.*/
+  _info->playback_gain_q8=_of->gain_offset_q8;
+  /*Determine the selected source and the reason each category was or was not
+     used.*/
+  if(_of->gain_type==OP_ALBUM_GAIN){
+    _info->album_reason=prov->album_gain_source==OP_GAIN_SOURCE_ALBUM?
+     OP_GAIN_REASON_OK:OP_GAIN_REASON_UNAVAILABLE;
+    if(prov->album_gain_source==OP_GAIN_SOURCE_ALBUM){
+      _info->tag_gain_source=OP_GAIN_SOURCE_ALBUM;
+      _info->tag_gain_q8=prov->album_gain_q8;
+      _info->tag_gain_index=prov->album_gain_index;
+    }
+    /*A valid track gain exists but is not the selected type; otherwise no
+       usable track gain was available (whether absent or all invalid).*/
+    _info->track_reason=prov->track_gain_source==OP_GAIN_SOURCE_TRACK?
+     OP_GAIN_REASON_WRONG_TYPE:OP_GAIN_REASON_UNAVAILABLE;
+    _info->playback_gain_q8+=_info->tag_gain_q8;
+    _info->playback_gain_q8+=head->output_gain;
+  }
+  else if(_of->gain_type==OP_TRACK_GAIN){
+    _info->track_reason=prov->track_gain_source==OP_GAIN_SOURCE_TRACK?
+     OP_GAIN_REASON_OK:OP_GAIN_REASON_UNAVAILABLE;
+    if(prov->track_gain_source==OP_GAIN_SOURCE_TRACK){
+      _info->tag_gain_source=OP_GAIN_SOURCE_TRACK;
+      _info->tag_gain_q8=prov->track_gain_q8;
+      _info->tag_gain_index=prov->track_gain_index;
+    }
+    /*A valid album gain exists but is not the selected type; otherwise no
+       usable album gain was available (whether absent or all invalid).*/
+    _info->album_reason=prov->album_gain_source==OP_GAIN_SOURCE_ALBUM?
+     OP_GAIN_REASON_WRONG_TYPE:OP_GAIN_REASON_UNAVAILABLE;
+    _info->playback_gain_q8+=_info->tag_gain_q8;
+    _info->playback_gain_q8+=head->output_gain;
+  }
+  else if(_of->gain_type==OP_HEADER_GAIN){
+    _info->tag_gain_source=OP_GAIN_SOURCE_HEADER;
+    _info->album_reason=OP_GAIN_REASON_HEADER_ONLY;
+    _info->track_reason=OP_GAIN_REASON_HEADER_ONLY;
+    _info->playback_gain_q8+=head->output_gain;
+  }
+  else{
+    OP_ASSERT(_of->gain_type==OP_ABSOLUTE_GAIN);
+    _info->tag_gain_source=OP_GAIN_SOURCE_NONE;
+    _info->album_reason=OP_GAIN_REASON_ABSOLUTE;
+    _info->track_reason=OP_GAIN_REASON_ABSOLUTE;
+  }
+  _info->playback_gain_q8=
+   OP_CLAMP(-32768,_info->playback_gain_q8,32767);
+  return 0;
+}
+
 void op_set_dither_enabled(OggOpusFile *_of,int _enabled){
 #if !defined(OP_FIXED_POINT)
   _of->dither_disabled=!_enabled;

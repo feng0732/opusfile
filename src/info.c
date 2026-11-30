@@ -416,6 +416,55 @@ const unsigned char *opus_tags_get_binary_suffix(const OpusTags *_tags,
   return len>0?(const unsigned char *)_tags->user_comments[ncomments]:NULL;
 }
 
+/*Parse a single R128 gain value.
+  The accept/reject decision and the arithmetic are a faithful, line-for-line
+   port of the parser that was originally inlined in opus_tags_get_gain(), so
+   the provenance report can never disagree with the gain actually selected
+   from the tags.
+  In particular, a value is accepted precisely when the scan ends on the
+   terminating NUL, which means an empty value or one containing only a sign is
+   accepted as a gain of zero, exactly as before.
+  \param _value   The NUL-terminated value portion of a gain comment (the bytes
+                   after the '=' separator).
+  \param _gain_q8 Returns the parsed gain, in 1/256ths of a dB, on success.
+                   Left unmodified on failure.
+  \return #OP_GAIN_REASON_OK on success, or one of
+           #OP_GAIN_REASON_NOT_AN_INTEGER, #OP_GAIN_REASON_TRAILING, or
+           #OP_GAIN_REASON_OUT_OF_RANGE explaining why the value was rejected.*/
+static int op_parse_r128_gain(const char *_value,int *_gain_q8){
+  const char *p;
+  const char *first_digit;
+  opus_int32  gain_q8;
+  int         negative;
+  p=_value;
+  negative=0;
+  if(*p=='-'){
+    negative=-1;
+    p++;
+  }
+  else if(*p=='+')p++;
+  first_digit=p;
+  gain_q8=0;
+  while(*p>='0'&&*p<='9'){
+    gain_q8=10*gain_q8+*p-'0';
+    if(gain_q8>32767-negative)break;
+    p++;
+  }
+  /*This is the exact acceptance test used by the original parser.*/
+  if(*p!='\0'){
+    /*The loop stopped on a digit because the magnitude overflowed, rather
+       than running out of digits.*/
+    if(*p>='0'&&*p<='9')return OP_GAIN_REASON_OUT_OF_RANGE;
+    /*A non-numeric byte terminated the scan.
+      If no digits were consumed, there was no integer at all; otherwise the
+       integer had trailing garbage.*/
+    return p==first_digit?OP_GAIN_REASON_NOT_AN_INTEGER:
+     OP_GAIN_REASON_TRAILING;
+  }
+  *_gain_q8=(int)(gain_q8+negative^negative);
+  return OP_GAIN_REASON_OK;
+}
+
 static int opus_tags_get_gain(const OpusTags *_tags,int *_gain_q8,
  const char *_tag_name,size_t _tag_len){
   char **comments;
@@ -427,27 +476,12 @@ static int opus_tags_get_gain(const OpusTags *_tags,int *_gain_q8,
   for(ci=0;ci<ncomments;ci++){
     OP_ASSERT(_tag_len<=(size_t)INT_MAX);
     if(opus_tagncompare(_tag_name,(int)_tag_len,comments[ci])==0){
-      char       *p;
-      opus_int32  gain_q8;
-      int         negative;
-      p=comments[ci]+_tag_len+1;
-      negative=0;
-      if(*p=='-'){
-        negative=-1;
-        p++;
+      int gain_q8;
+      if(op_parse_r128_gain(comments[ci]+_tag_len+1,&gain_q8)
+       ==OP_GAIN_REASON_OK){
+        *_gain_q8=gain_q8;
+        return 0;
       }
-      else if(*p=='+')p++;
-      gain_q8=0;
-      while(*p>='0'&&*p<='9'){
-        gain_q8=10*gain_q8+*p-'0';
-        if(gain_q8>32767-negative)break;
-        p++;
-      }
-      /*This didn't look like a signed 16-bit decimal integer.
-        Not a valid gain tag.*/
-      if(*p!='\0')continue;
-      *_gain_q8=(int)(gain_q8+negative^negative);
-      return 0;
     }
   }
   return OP_FALSE;
@@ -459,6 +493,106 @@ int opus_tags_get_album_gain(const OpusTags *_tags,int *_gain_q8){
 
 int opus_tags_get_track_gain(const OpusTags *_tags,int *_gain_q8){
   return opus_tags_get_gain(_tags,_gain_q8,"R128_TRACK_GAIN",15);
+}
+
+void opus_gain_provenance_clear(OpusGainProvenance *_prov){
+  if(_prov!=NULL){
+    _ogg_free(_prov->comments);
+    memset(_prov,0,sizeof(*_prov));
+  }
+}
+
+int opus_gain_provenance_query(const OpusTags *_tags,
+ OpusGainProvenance *_prov){
+  OpusGainCommentInfo *comments;
+  char               **all_comments;
+  int                 *comment_lengths;
+  int                  ncomments;
+  int                  nmatches;
+  int                  ci;
+  int                  si;
+  memset(_prov,0,sizeof(*_prov));
+  _prov->album_gain_source=OP_GAIN_SOURCE_NONE;
+  _prov->track_gain_source=OP_GAIN_SOURCE_NONE;
+  _prov->album_gain_index=-1;
+  _prov->track_gain_index=-1;
+  _prov->album_reason=OP_GAIN_REASON_ABSENT;
+  _prov->track_reason=OP_GAIN_REASON_ABSENT;
+  all_comments=_tags->user_comments;
+  comment_lengths=_tags->comment_lengths;
+  ncomments=_tags->comments;
+  /*First count the gain comments so we can make a single allocation.*/
+  nmatches=0;
+  for(ci=0;ci<ncomments;ci++){
+    if(opus_tagncompare("R128_ALBUM_GAIN",15,all_comments[ci])==0
+     ||opus_tagncompare("R128_TRACK_GAIN",15,all_comments[ci])==0){
+      nmatches++;
+    }
+  }
+  if(nmatches>0){
+    comments=(OpusGainCommentInfo *)_ogg_malloc(
+     sizeof(*comments)*nmatches);
+    if(OP_UNLIKELY(comments==NULL))return OP_EFAULT;
+  }
+  else comments=NULL;
+  _prov->comments=comments;
+  /*Walk the comments again, in order, recording every raw gain declaration and
+     the result of parsing it.*/
+  si=0;
+  for(ci=0;ci<ncomments;ci++){
+    char *comment;
+    int   is_album;
+    int   reason;
+    int   gain_q8;
+    comment=all_comments[ci];
+    if(opus_tagncompare("R128_ALBUM_GAIN",15,comment)==0)is_album=1;
+    else if(opus_tagncompare("R128_TRACK_GAIN",15,comment)==0)is_album=0;
+    else continue;
+    comments[si].category=is_album?OP_GAIN_SOURCE_ALBUM:OP_GAIN_SOURCE_TRACK;
+    comments[si].comment_index=ci;
+    /*Reference the original bytes verbatim; embedded NULs are preserved via
+       comment_length.*/
+    comments[si].comment=comment;
+    comments[si].comment_length=comment_lengths[ci];
+    comments[si].gain_q8=0;
+    reason=op_parse_r128_gain(comment+16,&gain_q8);
+    comments[si].reason=reason;
+    if(reason==OP_GAIN_REASON_OK)comments[si].gain_q8=gain_q8;
+    if(is_album){
+      if(reason==OP_GAIN_REASON_OK){
+        /*Only the first valid album gain is selected, matching
+           opus_tags_get_album_gain().*/
+        if(_prov->album_gain_source==OP_GAIN_SOURCE_NONE){
+          _prov->album_gain_q8=gain_q8;
+          _prov->album_gain_source=OP_GAIN_SOURCE_ALBUM;
+          _prov->album_gain_index=si;
+          _prov->album_reason=OP_GAIN_REASON_OK;
+        }
+      }
+      else if(_prov->album_reason==OP_GAIN_REASON_ABSENT){
+        _prov->album_reason=OP_GAIN_REASON_NONE_VALID;
+      }
+    }
+    else{
+      if(reason==OP_GAIN_REASON_OK){
+        /*Only the first valid track gain is selected, matching
+           opus_tags_get_track_gain().*/
+        if(_prov->track_gain_source==OP_GAIN_SOURCE_NONE){
+          _prov->track_gain_q8=gain_q8;
+          _prov->track_gain_source=OP_GAIN_SOURCE_TRACK;
+          _prov->track_gain_index=si;
+          _prov->track_reason=OP_GAIN_REASON_OK;
+        }
+      }
+      else if(_prov->track_reason==OP_GAIN_REASON_ABSENT){
+        _prov->track_reason=OP_GAIN_REASON_NONE_VALID;
+      }
+    }
+    si++;
+  }
+  _prov->ncomments=si;
+  OP_ASSERT(si==nmatches);
+  return 0;
 }
 
 static int op_is_jpeg(const unsigned char *_buf,size_t _buf_sz){
