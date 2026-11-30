@@ -2138,6 +2138,177 @@ OP_WARN_UNUSED_RESULT int op_read_float_stereo(OggOpusFile *_of,
  float *_pcm,int _buf_size) OP_ARG_NONNULL(1);
 
 /**@}*/
+
+/**\name Functions for reading exact sample ranges
+
+   These functions decode an exact, half-open PCM sample range from a
+    seekable stream, specified on the same whole-file, 48&nbsp;kHz playback
+    timeline used by op_pcm_tell(), op_pcm_seek(), and op_pcm_total().
+   Unlike the regular reading functions, they return one fragment per link
+    overlapped by the range, so a range which spans links in a chained stream
+    where the channel count or mapping changes can still be represented
+    exactly.
+   The fragments are returned in playback order and partition the requested
+    range without gaps or overlaps: each fragment's OpusPCMFragment::pcm_end
+    is the next fragment's OpusPCMFragment::pcm_start, and the final
+    OpusPCMFragment::pcm_end is the requested range end.
+   Samples from different links are never mixed or downmixed together.
+
+   The endpoints refer to decoded, playable samples only.
+   Pre-skip, pre-roll, end-trimming, and any internal buffering do not change
+   their meaning.
+
+   All PCM storage returned through these APIs is owned by the
+    \c OggOpusFile, and is invalidated by the next call which decodes from or
+    seeks in that file (including another range read).
+   After a successful range read, the stream's decode position is the end of
+    the range; use op_pcm_seek() before resuming ordinary sequential reading
+    if you need a different position.*/
+/**@{*/
+
+/**A single contiguous run of decoded PCM samples belonging to one logical
+    link of a (possibly chained) Ogg Opus stream.
+   Range-reading functions fill in an array of these structures, one for each
+    link overlapped by the requested half-open sample range, in playback
+    order.
+   Each fragment carries its own link identity and channel layout, so the
+    channel count may differ between fragments.*/
+typedef struct OpusPCMFragment OpusPCMFragment;
+struct OpusPCMFragment{
+  /**A pointer to the decoded PCM samples for this fragment.
+     The samples are interleaved using the
+      <a href="https://www.xiph.org/vorbis/doc/Vorbis_I_spec.html#x1-810004.3.9">Vorbis
+      channel ordering</a>, at 48&nbsp;kHz.
+     The sample type depends on the reading function: signed native-endian
+      16-bit values for op_read_range(), or floats for
+      op_read_float_range().
+     This buffer is owned by the \c OggOpusFile and is invalidated by any
+      subsequent decode or seek call on that file, including another range
+      read.*/
+  void         *pcm;
+  /**The index of the link from which this fragment was decoded.
+     This may be passed to op_head(), op_tags(), op_serialno(), or
+      op_channel_count() to obtain further information about the logical
+      stream.*/
+  int           li;
+  /**The serial number of the logical Ogg Opus stream (link) that produced
+      this fragment.*/
+  opus_uint32   serialno;
+  /**The number of interleaved channels in the PCM buffer for this fragment.
+     This is equal to <code>op_channel_count(_of,OpusPCMFragment::li)</code>,
+      and may differ between fragments.
+     The full channel mapping for the fragment is available from
+      <code>op_head(_of,OpusPCMFragment::li)</code>.*/
+  int           nchannels;
+  /**The number of samples per channel in this fragment.
+     This is always equal to #pcm_end minus #pcm_start.*/
+  int           nsamples;
+  /**The PCM offset, relative to the start of the whole file, of the first
+      sample in this fragment, in samples at 48&nbsp;kHz.
+     This lies on the same whole-file playback timeline used by
+      op_pcm_tell(), op_pcm_seek(), and op_pcm_total().*/
+  ogg_int64_t   pcm_start;
+  /**The PCM offset, relative to the start of the whole file, one past the
+      last sample in this fragment, in samples at 48&nbsp;kHz.*/
+  ogg_int64_t   pcm_end;
+};
+
+/**Reads the exact, half-open range of playable samples
+    <code>[_start,_end)</code> from the whole-file 48&nbsp;kHz playback
+    timeline, as signed 16-bit PCM.
+   The range may span multiple links of a chained stream, including links
+    with different channel counts; in that case one fragment is returned per
+    link, in playback order.
+   A valid but empty range (<code>_start==_end</code>) is distinct from an
+    error: it succeeds with <code>*_nfrags</code> set to zero, and leaves the
+    stream position untouched.
+   \param      _of            The \c OggOpusFile from which to read.
+                              The stream must be fully opened and seekable.
+   \param      _start         The PCM offset of the first sample to read, in
+                               samples at 48&nbsp;kHz relative to the start of
+                               the whole stream.
+   \param      _end           The PCM offset one past the last sample to read.
+                              Must be greater than or equal to \a _start and no
+                               greater than <code>op_pcm_total(_of,-1)</code>.
+   \param[out] _frags         An array of fragment descriptors to fill in.
+                              To guarantee the request can be represented, this
+                               must have room for at least
+                               op_link_count() entries.
+                              The PCM pointers written into these descriptors
+                               are owned by the \c OggOpusFile and are
+                               invalidated by any subsequent decode or seek
+                               call on that file.
+   \param      _frag_capacity The number of entries available in \a _frags.
+   \param[out] _nfrags        Returns the number of fragments written to
+                               \a _frags.
+                              This is zero for a valid empty range.
+   \return 0 on success, including a valid empty range, or a negative value
+            on failure.
+   \retval #OP_EFAULT  An internal memory allocation failed.
+   \retval #OP_EINVAL  The stream was only partially open, \a _start was
+                       negative, \a _end was smaller than \a _start, the
+                       range extended past the end of the stream, or
+                       \a _frag_capacity was too small to hold one fragment
+                       per overlapped link.
+   \retval #OP_ENOSEEK The stream is not seekable.
+   \retval #OP_EREAD   An underlying read or seek operation failed.
+   \retval #OP_EBADLINK
+                       The bitstream structure was sufficiently malformed
+                        that the exact range could not be decoded.
+   \retval #OP_EBADPACKET
+                       A packet in the requested range failed to decode.*/
+OP_WARN_UNUSED_RESULT int op_read_range(OggOpusFile *_of,
+ ogg_int64_t _start,ogg_int64_t _end,OpusPCMFragment *_frags,
+ int _frag_capacity,int *_nfrags) OP_ARG_NONNULL(1) OP_ARG_NONNULL(4)
+ OP_ARG_NONNULL(6);
+
+/**Reads the exact, half-open range of playable samples
+    <code>[_start,_end)</code> from the whole-file 48&nbsp;kHz playback
+    timeline, as floating-point PCM.
+   This is otherwise identical to op_read_range(), but returns float samples
+    with a nominal range of <code>[-1.0,1.0]</code> instead of signed 16-bit
+    samples.
+   \param      _of            The \c OggOpusFile from which to read.
+                              The stream must be fully opened and seekable.
+   \param      _start         The PCM offset of the first sample to read, in
+                               samples at 48&nbsp;kHz relative to the start of
+                               the whole stream.
+   \param      _end           The PCM offset one past the last sample to read.
+                              Must be greater than or equal to \a _start and no
+                               greater than <code>op_pcm_total(_of,-1)</code>.
+   \param[out] _frags         An array of fragment descriptors to fill in.
+                              To guarantee the request can be represented, this
+                               must have room for at least
+                               op_link_count() entries.
+                              The PCM pointers written into these descriptors
+                               are owned by the \c OggOpusFile and are
+                               invalidated by any subsequent decode or seek
+                               call on that file.
+   \param      _frag_capacity The number of entries available in \a _frags.
+   \param[out] _nfrags        Returns the number of fragments written to
+                               \a _frags.
+                              This is zero for a valid empty range.
+   \return 0 on success, including a valid empty range, or a negative value
+            on failure.
+   \retval #OP_EFAULT  An internal memory allocation failed.
+   \retval #OP_EINVAL  The stream was only partially open, \a _start was
+                       negative, \a _end was smaller than \a _start, the
+                       range extended past the end of the stream, or
+                       \a _frag_capacity was too small to hold one fragment
+                       per overlapped link.
+   \retval #OP_ENOSEEK The stream is not seekable.
+   \retval #OP_EREAD   An underlying read or seek operation failed.
+   \retval #OP_EBADLINK
+                       The bitstream structure was sufficiently malformed
+                        that the exact range could not be decoded.
+   \retval #OP_EBADPACKET
+                       A packet in the requested range failed to decode.*/
+OP_WARN_UNUSED_RESULT int op_read_float_range(OggOpusFile *_of,
+ ogg_int64_t _start,ogg_int64_t _end,OpusPCMFragment *_frags,
+ int _frag_capacity,int *_nfrags) OP_ARG_NONNULL(1) OP_ARG_NONNULL(4)
+ OP_ARG_NONNULL(6);
+
+/**@}*/
 /**@}*/
 
 # if OP_GNUC_PREREQ(4,0)

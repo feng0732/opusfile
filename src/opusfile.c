@@ -1490,6 +1490,8 @@ static void op_decode_clear(OggOpusFile *_of){
 static void op_clear(OggOpusFile *_of){
   OggOpusLink *links;
   _ogg_free(_of->od_buffer);
+  _ogg_free(_of->range_pcm);
+  _ogg_free(_of->range_pcm_alt);
   if(_of->od!=NULL)opus_multistream_decoder_destroy(_of->od);
   links=_of->links;
   if(!_of->seekable){
@@ -2952,6 +2954,153 @@ static int op_read_native(OggOpusFile *_of,
   }
 }
 
+/*Grow one of the range-reading scratch buffers to hold at least _need bytes.
+  The existing contents are preserved.
+  Return 0 on success, or OP_EFAULT on allocation failure.*/
+static int op_range_grow(void **_buf,size_t *_size,size_t _need){
+  if(_need>*_size){
+    void *buf;
+    buf=_ogg_realloc(*_buf,_need);
+    if(OP_UNLIKELY(buf==NULL))return OP_EFAULT;
+    *_buf=buf;
+    *_size=_need;
+  }
+  return 0;
+}
+
+/*Decode the exact, half-open sample range [_start,_end) into native-format
+   scratch storage, partitioning the result into one fragment per overlapped
+   link, in playback order.
+  The endpoints are whole-file, 48 kHz playable-sample offsets, on the same
+   timeline used by op_pcm_tell()/op_pcm_seek().
+  On success, the PCM pointers in _frags point into _of->range_pcm.*/
+static int op_read_range_native(OggOpusFile *_of,
+ ogg_int64_t _start,ogg_int64_t _end,OpusPCMFragment *_frags,
+ int _frag_capacity,int *_nfrags){
+  const OggOpusLink *links;
+  ogg_int64_t        total;
+  ogg_int64_t        nframes;
+  ogg_int64_t        pos;
+  size_t             nbytes;
+  op_sample         *dst;
+  int                nchannels_max;
+  int                nfrags_needed;
+  int                nfrags;
+  int                nlinks;
+  int                ret;
+  int                li;
+  *_nfrags=0;
+  if(OP_UNLIKELY(_of->ready_state<OP_OPENED))return OP_EINVAL;
+  if(OP_UNLIKELY(!_of->seekable))return OP_ENOSEEK;
+  if(OP_UNLIKELY(_start<0||_end<_start))return OP_EINVAL;
+  links=_of->links;
+  nlinks=_of->nlinks;
+  total=op_pcm_total(_of,-1);
+  if(OP_UNLIKELY(total<0))return (int)total;
+  if(OP_UNLIKELY(_end>total))return OP_EINVAL;
+  /*A valid, empty range produces no fragments and leaves the stream position
+     untouched.*/
+  if(_start==_end)return 0;
+  /*Count the links overlapped by the half-open range, along with the exact
+     number of frames required and the largest channel layout involved.*/
+  nfrags_needed=0;
+  nframes=0;
+  nchannels_max=1;
+  for(li=0;li<nlinks;li++){
+    ogg_int64_t off;
+    ogg_int64_t dur;
+    ogg_int64_t lo;
+    ogg_int64_t hi;
+    off=links[li].pcm_file_offset;
+    dur=op_pcm_total(_of,li);
+    lo=OP_MAX(_start,off);
+    hi=OP_MIN(_end,off+dur);
+    if(hi>lo){
+      nfrags_needed++;
+      nframes+=hi-lo;
+      nchannels_max=OP_MAX(nchannels_max,links[li].head.channel_count);
+    }
+  }
+  if(OP_UNLIKELY(nfrags_needed>_frag_capacity))return OP_EINVAL;
+  /*Allocate (or reuse) enough native scratch storage for the whole range.
+    Guard against size_t overflow before multiplying.*/
+  if(OP_UNLIKELY((size_t)nframes>
+   (size_t)-1/(sizeof(op_sample)*(size_t)nchannels_max))){
+    return OP_EFAULT;
+  }
+  nbytes=(size_t)nframes*(size_t)nchannels_max*sizeof(op_sample);
+  ret=op_range_grow(&_of->range_pcm,&_of->range_pcm_size,nbytes);
+  if(OP_UNLIKELY(ret<0))return ret;
+  /*Seek to the exact first playable sample of the range.
+    The seek handles pre-skip/pre-roll internally, so the endpoints keep their
+     whole-file timeline meaning regardless of buffering state.*/
+  ret=op_pcm_seek(_of,_start);
+  if(OP_UNLIKELY(ret<0))return ret;
+  /*Decode link by link so samples from links with different channel layouts
+     are never mixed into a single fragment.*/
+  nfrags=0;
+  pos=_start;
+  dst=(op_sample *)_of->range_pcm;
+  while(pos<_end){
+    ogg_int64_t link_end;
+    int         cur_li;
+    int         nchannels;
+    int         want;
+    int         got;
+    cur_li=_of->cur_link;
+    nchannels=links[cur_li].head.channel_count;
+    link_end=links[cur_li].pcm_file_offset+op_pcm_total(_of,cur_li);
+    /*Cap each read at the requested range end and the link boundary, and so
+       the value count passed to op_read_native() fits in an int; the outer
+       loop continues until the whole range is decoded.
+      op_read_native() may hand back a whole decoded packet, so the range-end
+       cap is what keeps the output from overshooting the request.*/
+    want=(int)OP_MIN(OP_MIN(_end-pos,link_end-pos),
+     OP_INT32_MAX/nchannels);
+    if(OP_UNLIKELY(want<=0)){
+      /*We are positioned exactly at a link boundary.
+        Nudge the decoder across it without consuming any samples; a healthy
+         stream must advance to the next link.*/
+      int prev_li;
+      prev_li=_of->cur_link;
+      got=op_read_native(_of,NULL,0,NULL);
+      if(OP_UNLIKELY(got<0))return got;
+      if(OP_UNLIKELY(_of->cur_link==prev_li))return OP_EBADLINK;
+      continue;
+    }
+    got=op_read_native(_of,dst,want*nchannels,NULL);
+    if(OP_UNLIKELY(got<0))return got;
+    if(OP_UNLIKELY(got==0))return OP_EBADLINK;
+    /*The read must stay inside the link whose layout the fragment describes.
+      Crossing the boundary here would mean the link duration table and the
+       decoded timeline disagreed, and mixing layouts would be unsafe.*/
+    if(OP_UNLIKELY(_of->cur_link!=cur_li))return OP_EBADLINK;
+    if(nfrags==0||_frags[nfrags-1].li!=cur_li){
+      OpusPCMFragment *f;
+      f=_frags+nfrags++;
+      f->pcm=dst;
+      f->li=cur_li;
+      f->serialno=links[cur_li].serialno;
+      f->nchannels=nchannels;
+      f->nsamples=got;
+      f->pcm_start=pos;
+      f->pcm_end=pos+got;
+    }
+    else{
+      OpusPCMFragment *f;
+      f=_frags+nfrags-1;
+      f->nsamples+=got;
+      f->pcm_end+=got;
+    }
+    dst+=got*nchannels;
+    pos+=got;
+  }
+  OP_ASSERT(pos==_end);
+  OP_ASSERT(nfrags==nfrags_needed);
+  *_nfrags=nfrags;
+  return 0;
+}
+
 /*A generic filter to apply to the decoded audio data.
   _src is non-const because we will destructively modify the contents of the
    source buffer that we consume in some cases.*/
@@ -3167,6 +3316,51 @@ int op_read_float_stereo(OggOpusFile *_of,float *_pcm,int _buf_size){
 
 # endif
 
+int op_read_range(OggOpusFile *_of,ogg_int64_t _start,ogg_int64_t _end,
+ OpusPCMFragment *_frags,int _frag_capacity,int *_nfrags){
+  /*In fixed-point builds the native sample type already is opus_int16, so
+     the decoded range can be returned directly.*/
+  return op_read_range_native(_of,_start,_end,_frags,_frag_capacity,_nfrags);
+}
+
+# if !defined(OP_DISABLE_FLOAT_API)
+
+int op_read_float_range(OggOpusFile *_of,ogg_int64_t _start,ogg_int64_t _end,
+ OpusPCMFragment *_frags,int _frag_capacity,int *_nfrags){
+  int          nfrags;
+  size_t       nbytes;
+  int          i;
+  int          ret;
+  ret=op_read_range_native(_of,_start,_end,_frags,_frag_capacity,_nfrags);
+  if(OP_UNLIKELY(ret<0))return ret;
+  nfrags=*_nfrags;
+  if(nfrags==0)return 0;
+  /*Convert each fragment from native 16-bit samples to float, in place in a
+     separate scratch buffer so the fragment descriptors can be repointed.*/
+  nbytes=0;
+  for(i=0;i<nfrags;i++){
+    nbytes+=(size_t)_frags[i].nsamples*(size_t)_frags[i].nchannels
+     *sizeof(float);
+  }
+  ret=op_range_grow(&_of->range_pcm_alt,&_of->range_pcm_alt_size,nbytes);
+  if(OP_UNLIKELY(ret<0))return ret;
+  {
+    float *dst;
+    dst=(float *)_of->range_pcm_alt;
+    for(i=0;i<nfrags;i++){
+      int nvalues;
+      nvalues=_frags[i].nsamples*_frags[i].nchannels;
+      op_short2float_filter(_of,dst,nvalues,
+       (op_sample *)_frags[i].pcm,_frags[i].nsamples,_frags[i].nchannels);
+      _frags[i].pcm=dst;
+      dst+=nvalues;
+    }
+  }
+  return 0;
+}
+
+# endif
+
 #else
 
 # if defined(OP_HAVE_LRINTF)
@@ -3361,6 +3555,47 @@ int op_read_stereo(OggOpusFile *_of,opus_int16 *_pcm,int _buf_size){
 int op_read_float_stereo(OggOpusFile *_of,float *_pcm,int _buf_size){
   _of->state_channel_count=0;
   return op_filter_read_native(_of,_pcm,_buf_size,op_stereo_filter,NULL);
+}
+
+int op_read_float_range(OggOpusFile *_of,ogg_int64_t _start,ogg_int64_t _end,
+ OpusPCMFragment *_frags,int _frag_capacity,int *_nfrags){
+  /*In floating-point builds the native sample type already is float, so the
+     decoded range can be returned directly.*/
+  return op_read_range_native(_of,_start,_end,_frags,_frag_capacity,_nfrags);
+}
+
+int op_read_range(OggOpusFile *_of,ogg_int64_t _start,ogg_int64_t _end,
+ OpusPCMFragment *_frags,int _frag_capacity,int *_nfrags){
+  int          nfrags;
+  size_t       nbytes;
+  int          i;
+  int          ret;
+  ret=op_read_range_native(_of,_start,_end,_frags,_frag_capacity,_nfrags);
+  if(OP_UNLIKELY(ret<0))return ret;
+  nfrags=*_nfrags;
+  if(nfrags==0)return 0;
+  /*Convert each fragment from native float samples to 16-bit, in place in a
+     separate scratch buffer so the fragment descriptors can be repointed.*/
+  nbytes=0;
+  for(i=0;i<nfrags;i++){
+    nbytes+=(size_t)_frags[i].nsamples*(size_t)_frags[i].nchannels
+     *sizeof(opus_int16);
+  }
+  ret=op_range_grow(&_of->range_pcm_alt,&_of->range_pcm_alt_size,nbytes);
+  if(OP_UNLIKELY(ret<0))return ret;
+  {
+    opus_int16 *dst;
+    dst=(opus_int16 *)_of->range_pcm_alt;
+    for(i=0;i<nfrags;i++){
+      int nvalues;
+      nvalues=_frags[i].nsamples*_frags[i].nchannels;
+      op_float2short_filter(_of,dst,nvalues,
+       (op_sample *)_frags[i].pcm,_frags[i].nsamples,_frags[i].nchannels);
+      _frags[i].pcm=dst;
+      dst+=nvalues;
+    }
+  }
+  return 0;
 }
 
 #endif

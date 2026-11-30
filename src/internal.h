@@ -231,6 +231,17 @@ struct OggOpusFile{
   int                od_buffer_pos;
   /*The number of valid samples in the decoded buffer.*/
   int                od_buffer_size;
+  /*Scratch PCM storage for the fragments returned by the exact-range
+     reading functions (op_read_range()/op_read_float_range()).
+    This holds the native-format decoded samples.*/
+  void              *range_pcm;
+  /*The size of range_pcm, in bytes.*/
+  size_t             range_pcm_size;
+  /*Scratch PCM storage for range fragments after conversion to the other
+     output format, if such a conversion is needed.*/
+  void              *range_pcm_alt;
+  /*The size of range_pcm_alt, in bytes.*/
+  size_t             range_pcm_alt_size;
   /*The type of gain offset to apply.
     One of OP_HEADER_GAIN, OP_ALBUM_GAIN, OP_TRACK_GAIN, or OP_ABSOLUTE_GAIN.*/
   int                gain_type;
