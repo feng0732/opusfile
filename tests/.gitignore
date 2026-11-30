@@ -1,0 +1,5 @@
+# Test build outputs
+build_tests/
+build-cmake/
+*.o
+opf_tests
