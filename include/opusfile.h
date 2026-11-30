@@ -1802,6 +1802,82 @@ typedef int (*op_decode_cb_func)(void *_ctx,OpusMSDecoder *_decoder,void *_pcm,
 void op_set_decode_callback(OggOpusFile *_of,
  op_decode_cb_func _decode_cb,void *_ctx) OP_ARG_NONNULL(1);
 
+/**Called whenever playback advances into a new link of a chained stream.
+
+   Unlike op_set_decode_callback(), which is invoked for every decoded packet
+    (including audio that is later discarded for pre-skip, pre-roll,
+    end-trimming, or after a seek), this callback is only invoked when the
+    first <em>playable</em> samples of a link are actually about to be
+    delivered to the application by op_read(), op_read_float(),
+    op_read_stereo(), or op_read_float_stereo().
+   It therefore reports link changes in the exact order in which their audio is
+    played, and never for a link whose audio is entirely skipped or discarded.
+
+   Because the callback fires at the same point at which the corresponding PCM
+    is handed over, the parameters describe the audio that is delivered
+    together with (or immediately after) the callback.
+   The \a _head and \a _tags structures are deep copies owned by the
+    application: they remain valid after the library moves on to another link
+    and releases the resources associated with the old one (which happens
+    immediately for unseekable streams).
+   This lets an application retain the channel layout and tags for later
+    display without copying them again itself.
+   The application is responsible for freeing \a _tags with opus_tags_clear()
+    once it is no longer needed.
+   \a _head is passed by value and requires no cleanup.
+
+   The very first link is also reported the first time one of the read
+    functions returns its audio.
+   After a seek, the callback is invoked again whenever playback resumes in a
+    link different from the one most recently reported, so that an application
+    can re-synchronize its display after a cross-link seek.
+   Seeking within the same link does not generate another notification.
+
+   Installing or clearing this callback never changes the PCM data returned by
+    the read functions, nor the errors they propagate.
+   Applications that never install a callback observe exactly the original
+    behavior.
+   If memory for the copied tags cannot be allocated, the notification for
+    that link is skipped (and playback proceeds normally), so an allocation
+    failure is never turned into a read error.
+   \param _ctx       The application-provided callback context.
+   \param _li        The index of the link whose audio is about to be
+                     delivered.
+                     For seekable streams this is the permanent link index in
+                      the range 0...op_link_count()-1; for unseekable streams
+                      it is a monotonically increasing counter starting at 0,
+                      matching op_current_link().
+   \param _serialno  The serial number of the Ogg logical bitstream for the
+                     link, i.e., its audio identity.
+   \param _head      A copy of the ID header of the link, describing the
+                     channel layout and other playback parameters of the
+                     upcoming audio.
+   \param _tags      A copy of the comment header (metadata) of the link.
+                     The application takes ownership of this structure and must
+                      release it with opus_tags_clear().*/
+typedef void (*op_link_change_cb_func)(void *_ctx,int _li,
+ opus_uint32 _serialno,const OpusHead *_head,OpusTags *_tags);
+
+/**Sets the callback used to report playback advances into a new link.
+   When set, \a _link_change_cb is invoked at most once per link, immediately
+    before the first playable samples of that link are delivered by one of the
+    op_read() family of functions.
+   The #OpusHead and #OpusTags passed to it are independent copies that stay
+    valid after the library releases the corresponding link, with the
+    application owning the #OpusTags and being responsible for calling
+    opus_tags_clear() on them.
+   This function does not alter decoding, buffering, seeking, or error
+    reporting; passing <code>NULL</code> for \a _link_change_cb disables the
+    notifications and restores fully passive behavior.
+   \param _of             The \c OggOpusFile on which to set the callback.
+   \param _link_change_cb The callback function to call, or <code>NULL</code>
+                           to disable link-change notifications.
+   \param _ctx            The application-provided context pointer to pass to
+                           the callback on each call.
+   \see op_link_change_cb_func*/
+void op_set_link_change_callback(OggOpusFile *_of,
+ op_link_change_cb_func _link_change_cb,void *_ctx) OP_ARG_NONNULL(1);
+
 /**Gain offset type that indicates that the provided offset is relative to the
     header gain.
    This is the default.*/

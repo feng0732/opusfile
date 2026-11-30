@@ -217,6 +217,19 @@ struct OggOpusFile{
   op_decode_cb_func  decode_cb;
   /*The application-provided packet decode callback context.*/
   void              *decode_cb_ctx;
+  /*The application-provided link change callback.
+    This is invoked when the first playable samples of a new link are about to
+     be delivered, and is NULL when no application subscribed to link change
+     notifications.*/
+  op_link_change_cb_func link_change_cb;
+  /*The application-provided link change callback context.*/
+  void              *link_change_cb_ctx;
+  /*The index of the link most recently announced via link_change_cb.
+    This is -1 until the first playable samples are delivered, so the first
+     link always generates a notification.
+    A seek resets this to -1, so playback resuming in a different link is
+     re-announced, while a seek within the same link is not.*/
+  int                announced_link;
   /*The stream count used to initialize the decoder.*/
   int                od_stream_count;
   /*The coupled stream count used to initialize the decoder.*/

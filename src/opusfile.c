@@ -1480,6 +1480,11 @@ static void op_decode_clear(OggOpusFile *_of){
   _of->od_buffer_size=0;
   _of->prev_packet_gp=-1;
   _of->prev_page_offset=-1;
+  /*A seek or a streamed link boundary dumps the playback position, so force
+     the next link that actually delivers playable audio to be announced again,
+     even if it is the same link index as before (e.g., after a cross-link
+     seek).*/
+  _of->announced_link=-1;
   if(!_of->seekable){
     OP_ASSERT(_of->ready_state>=OP_INITSET);
     opus_tags_clear(&_of->links[0].tags);
@@ -2752,6 +2757,54 @@ void op_set_decode_callback(OggOpusFile *_of,
   _of->decode_cb_ctx=_ctx;
 }
 
+/*Announce a link change immediately before the first playable samples of the
+   current link are handed to the application.
+  This is the single funnel through which every public read path
+   (op_read_native() and op_filter_read_native()) passes actual PCM, so the
+   notifications always follow the true playback order, including across seeks.
+  The link's head is passed by value, and its tags are deep-copied, so the
+   application can keep both even after the library releases the link (which
+   happens immediately on unseekable sources when the next link starts).
+  A failure to allocate the tag copy merely skips the notification; it never
+   alters the PCM delivery or the error propagation of the surrounding read.*/
+static void op_announce_link_if_changed(OggOpusFile *_of){
+  int cur_link;
+  int li;
+  if(_of->link_change_cb==NULL)return;
+  cur_link=_of->cur_link;
+  if(_of->announced_link==cur_link)return;
+  li=_of->seekable?cur_link:0;
+  /*Use an initialized tags structure so opus_tags_clear() is always safe, even
+     if the copy fails partway through.*/
+  {
+    OpusTags tags;
+    int      ret;
+    opus_tags_init(&tags);
+    ret=opus_tags_copy(&tags,&_of->links[li].tags);
+    if(OP_LIKELY(ret>=0)){
+      OpusHead head;
+      /*OpusHead is a flat structure; a value copy keeps the channel layout and
+         the full mapping table independent of the link's lifetime.*/
+      head=_of->links[li].head;
+      _of->announced_link=cur_link;
+      (*_of->link_change_cb)(_of->link_change_cb_ctx,cur_link,
+       _of->links[li].serialno,&head,&tags);
+    }
+    /*If the copy failed, leave announced_link untouched so we retry on the
+       next delivery, and let playback continue without signaling an error.*/
+  }
+}
+
+void op_set_link_change_callback(OggOpusFile *_of,
+ op_link_change_cb_func _link_change_cb,void *_ctx){
+  _of->link_change_cb=_link_change_cb;
+  _of->link_change_cb_ctx=_ctx;
+  /*Force the current link to be (re-)announced on the next delivery whenever
+     a new callback is installed, regardless of what was previously reported to
+     a different callback.*/
+  _of->announced_link=-1;
+}
+
 int op_set_gain_offset(OggOpusFile *_of,
  int _gain_type,opus_int32 _gain_offset_q8){
   if(_gain_type!=OP_HEADER_GAIN&&_gain_type!=OP_ALBUM_GAIN
@@ -2854,6 +2907,9 @@ static int op_read_native(OggOpusFile *_of,
           That would technically be undefined behavior, even if the number of
            bytes to copy were zero.*/
         if(nsamples>0){
+          /*These samples are about to be delivered to the application, so this
+             is the point at which a link change must be reported.*/
+          op_announce_link_if_changed(_of);
           memcpy(_pcm,_of->od_buffer+nchannels*od_buffer_pos,
            sizeof(*_pcm)*nchannels*nsamples);
           od_buffer_pos+=nsamples;
@@ -2932,6 +2988,9 @@ static int op_read_native(OggOpusFile *_of,
             _of->bytes_tracked+=pop->bytes;
             _of->samples_tracked+=trimmed_duration;
             if(OP_LIKELY(trimmed_duration>0)){
+              /*The trimmed samples in _pcm are about to be handed back, so
+                 report the link change (if any) at this delivery point.*/
+              op_announce_link_if_changed(_of);
               if(_li!=NULL)*_li=_of->cur_link;
               return trimmed_duration;
             }
@@ -2977,6 +3036,13 @@ static int op_filter_read_native(OggOpusFile *_of,void *_dst,int _dst_sz,
        _of->od_buffer+nchannels*od_buffer_pos,ret,nchannels);
       OP_ASSERT(ret>=0);
       OP_ASSERT(ret<=_of->od_buffer_size-od_buffer_pos);
+      if(OP_LIKELY(ret>0)){
+        /*The filtered PCM is now ready for delivery, so this is the point at
+           which stereo/float callers learn about a link change.
+          The inner op_read_native() call deliberately does not announce links
+           for this path, so each link is reported exactly once.*/
+        op_announce_link_if_changed(_of);
+      }
       od_buffer_pos+=ret;
       _of->od_buffer_pos=od_buffer_pos;
     }
