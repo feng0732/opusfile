@@ -1834,6 +1834,263 @@ opus_int32 op_bitrate_instant(OggOpusFile *_of){
   return ret;
 }
 
+/*Per-link byte accounting accumulators.
+  Only the bytes of completed audio data packets from the logical stream
+   selected for playback are counted directly; everything else in the link's
+   region (metadata pages, Ogg framing, other multiplexed streams, incomplete
+   continued packets, non-page garbage) is derived as overhead so that
+   file_bytes always equals mux_overhead_bytes+audio_packet_bytes.*/
+typedef struct OpusLinkBytes OpusLinkBytes;
+struct OpusLinkBytes{
+  /*Bytes in completed Opus audio data packets from the chosen logical stream.*/
+  opus_int64 audio_packet_bytes;
+  /*Region size: bytes from the link's first page up to the next link's first
+     page (or the end of the physical stream for the last link).*/
+  opus_int64 file_bytes;
+};
+
+/*Feed a page to a private ogg_stream_state for one logical stream, counting
+   the bytes of each completed audio packet against the link that owns the
+   stream.
+  Cross-page (continued) packets stay inside the same ogg_stream_state and are
+   therefore always attributed to their owning link, and counted exactly once
+   when they finally complete.
+  Returns 0 on success, or OP_EFAULT on allocation failure.*/
+static int op_count_audio_packets(ogg_stream_state *_os,ogg_page *_og,
+ opus_int64 *_audio_packet_bytes){
+  int ret;
+  ret=ogg_stream_pagein(_os,_og);
+  if(OP_UNLIKELY(ret!=0))return OP_EFAULT;
+  for(;;){
+    ogg_packet packet;
+    ret=ogg_stream_packetout(_os,&packet);
+    if(ret==0)break;
+    if(ret<0){
+      /*A hole: a packet was lost, and its bytes were never in the pages we
+         saw, so there is nothing to count for it.
+        Keep draining, as later packets on the same page are still valid and
+         must be counted.*/
+      continue;
+    }
+    *_audio_packet_bytes+=packet.bytes;
+  }
+  /*Any data still buffered in the stream state is part of an incomplete
+     continued packet and is treated as overhead.*/
+  return 0;
+}
+
+/*Scan the whole physical stream once with private ogg framing state, building
+   per-link byte accounting without touching the caller's playback state.
+  The caller's read position and ogg_sync_state are saved on entry and
+   restored on every exit path.*/
+static int op_scan_link_bytes(OggOpusFile *_of,OpusLinkBytes *_lb){
+  OpusFileCallbacks  cb;
+  OggOpusLink       *links;
+  ogg_sync_state     oy;
+  ogg_stream_state   os;
+  opus_int64         saved_offset;
+  opus_int64         scan_end;
+  opus_int64         pos;
+  int                nlinks;
+  int                li;
+  int                stream_li;
+  int                have_os;
+  int                ret;
+  cb=_of->callbacks;
+  links=_of->links;
+  nlinks=_of->nlinks;
+  saved_offset=_of->offset;
+  ret=ogg_sync_init(&oy);
+  if(OP_UNLIKELY(ret!=0))return OP_EFAULT;
+  have_os=0;
+  li=0;
+  stream_li=-1;
+  pos=0;
+  scan_end=_of->end;
+  if(OP_UNLIKELY(cb.seek==NULL
+   ||(*cb.seek)(_of->stream,0,SEEK_SET)!=0)){
+    ogg_sync_clear(&oy);
+    return OP_EREAD;
+  }
+  for(;;){
+    ogg_page      og;
+    opus_int64    page_offset;
+    opus_int64    page_size;
+    ogg_uint32_t  serialno;
+    int           more;
+    more=ogg_sync_pageseek(&oy,&og);
+    if(OP_UNLIKELY(more<0)){
+      /*Skipped non-page bytes; they belong to whatever link region we are in
+         and will be picked up as overhead via the region size.*/
+      pos-=more;
+      continue;
+    }
+    if(more==0){
+      unsigned char *buffer;
+      int            read_nbytes;
+      if(pos>=scan_end)break;
+      read_nbytes=(int)OP_MIN(scan_end-pos,(opus_int64)OP_READ_SIZE);
+      buffer=(unsigned char *)ogg_sync_buffer(&oy,read_nbytes);
+      if(OP_UNLIKELY(buffer==NULL)){
+        ret=OP_EFAULT;
+        goto done;
+      }
+      read_nbytes=(int)(*cb.read)(_of->stream,buffer,read_nbytes);
+      if(OP_UNLIKELY(read_nbytes<0)){
+        ret=OP_EREAD;
+        goto done;
+      }
+      if(read_nbytes==0)break;
+      ogg_sync_wrote(&oy,read_nbytes);
+      continue;
+    }
+    /*Got a complete page.*/
+    page_offset=pos;
+    page_size=(opus_int64)more;
+    pos+=page_size;
+    serialno=(ogg_uint32_t)ogg_page_serialno(&og);
+    /*Advance to the link whose region contains this page.
+      Link li covers [links[li].offset, links[li+1].offset) (or the end of the
+       physical stream for the last link).*/
+    while(li+1<nlinks&&page_offset>=links[li+1].offset)li++;
+    if(have_os&&stream_li!=li){
+      /*We crossed a link boundary.
+        Tear down the previous link's packet assembler.
+        Any bytes still buffered in an incomplete continued packet remain in
+         the old link's region size and are counted as overhead rather than
+         audio payload, and are never attributed to the new link.*/
+      ogg_stream_clear(&os);
+      have_os=0;
+      stream_li=-1;
+    }
+    if(serialno==links[li].serialno
+     &&page_offset>=links[li].data_offset){
+      /*A data page from the Opus logical stream selected for playback.
+        Header pages (before data_offset) contain metadata, not audio payload,
+         and are never submitted here.*/
+      if(!have_os){
+        ret=ogg_stream_init(&os,(int)serialno);
+        if(OP_UNLIKELY(ret!=0)){
+          ret=OP_EFAULT;
+          goto done;
+        }
+        have_os=1;
+        stream_li=li;
+      }
+      ret=op_count_audio_packets(&os,&og,
+       &_lb[li].audio_packet_bytes);
+      if(OP_UNLIKELY(ret<0))goto done;
+    }
+  }
+  ret=0;
+ done:
+  if(have_os)ogg_stream_clear(&os);
+  ogg_sync_clear(&oy);
+  /*Restore the playback state.
+    During playback the physical stream position runs ahead of _of->offset by
+     the data still buffered in the caller's ogg_sync_state, so merely moving
+     the stream back would leave that buffer misaligned with the stream.
+    Reposition to the saved logical offset and reset the caller's sync state,
+     exactly as an ordinary seek does; the buffered (and already parsed)
+     packet queue in _of->op is unaffected and keeps playback contiguous.*/
+  if(OP_UNLIKELY(cb.seek==NULL
+   ||(*cb.seek)(_of->stream,saved_offset,SEEK_SET)!=0)){
+    if(ret>=0)ret=OP_EREAD;
+  }
+  else{
+    ogg_sync_reset(&_of->oy);
+  }
+  return ret;
+}
+
+int op_link_bitrate_info(const OggOpusFile *_of,int _li,
+ OpusLinkBitrateInfo *_info){
+  OpusLinkBytes *lb;
+  OggOpusLink   *links;
+  opus_int64     total_file_bytes;
+  opus_int64     total_audio_bytes;
+  ogg_int64_t    total_playable_samples;
+  ogg_int64_t    playable_samples;
+  int            nlinks;
+  int            any_no_duration;
+  int            i;
+  int            ret;
+  if(OP_UNLIKELY(_of->ready_state<OP_OPENED))return OP_EINVAL;
+  if(OP_UNLIKELY(!_of->seekable))return OP_ENOSEEK;
+  nlinks=_of->nlinks;
+  if(OP_UNLIKELY(_li>=nlinks))return OP_EINVAL;
+  links=_of->links;
+  lb=(OpusLinkBytes *)_ogg_calloc(nlinks,sizeof(*lb));
+  if(OP_UNLIKELY(lb==NULL))return OP_EFAULT;
+  ret=op_scan_link_bytes((OggOpusFile *)_of,lb);
+  if(OP_UNLIKELY(ret<0)){
+    _ogg_free(lb);
+    return ret;
+  }
+  /*Fill in the region sizes.  These match op_raw_total() for each link, so
+     the whole-file and per-link attributions use the same boundaries.*/
+  for(i=0;i<nlinks;i++){
+    lb[i].file_bytes=(i+1>=nlinks?_of->end:links[i+1].offset)
+     -(i>0?links[i].offset:0);
+  }
+  total_file_bytes=0;
+  total_audio_bytes=0;
+  total_playable_samples=0;
+  any_no_duration=0;
+  for(i=0;i<nlinks;i++){
+    playable_samples=op_pcm_total(_of,i);
+    if(OP_UNLIKELY(playable_samples<=0))any_no_duration=1;
+    else total_playable_samples+=playable_samples;
+  }
+  if(_li<0){
+    /*Whole-stream statistics: sums of the per-link counts.*/
+    for(i=0;i<nlinks;i++){
+      total_file_bytes+=lb[i].file_bytes;
+      total_audio_bytes+=lb[i].audio_packet_bytes;
+    }
+    _info->file_bytes=total_file_bytes;
+    _info->audio_packet_bytes=total_audio_bytes;
+    _info->mux_overhead_bytes=total_file_bytes-total_audio_bytes;
+    if(any_no_duration||total_playable_samples<=0){
+      _info->playable_samples=-1;
+      _info->mux_bitrate=-1;
+      _info->audio_bitrate=-1;
+      _info->flags=OP_BITRATE_INFO_NO_DURATION;
+    }
+    else{
+      _info->playable_samples=total_playable_samples;
+      _info->mux_bitrate=op_calc_bitrate(_info->mux_overhead_bytes,
+       total_playable_samples);
+      _info->audio_bitrate=op_calc_bitrate(_info->audio_packet_bytes,
+       total_playable_samples);
+      _info->flags=0;
+    }
+  }
+  else{
+    _info->file_bytes=lb[_li].file_bytes;
+    _info->audio_packet_bytes=lb[_li].audio_packet_bytes;
+    _info->mux_overhead_bytes=
+     lb[_li].file_bytes-lb[_li].audio_packet_bytes;
+    playable_samples=op_pcm_total(_of,_li);
+    if(OP_UNLIKELY(playable_samples<=0)){
+      _info->playable_samples=-1;
+      _info->mux_bitrate=-1;
+      _info->audio_bitrate=-1;
+      _info->flags=OP_BITRATE_INFO_NO_DURATION;
+    }
+    else{
+      _info->playable_samples=playable_samples;
+      _info->mux_bitrate=op_calc_bitrate(_info->mux_overhead_bytes,
+       playable_samples);
+      _info->audio_bitrate=op_calc_bitrate(_info->audio_packet_bytes,
+       playable_samples);
+      _info->flags=0;
+    }
+  }
+  _ogg_free(lb);
+  return 0;
+}
+
 /*Given a serialno, find a link with a corresponding Opus stream, if it exists.
   Return: The index of the link to which the page belongs, or a negative number
            if it was not a desired Opus bitstream section.*/

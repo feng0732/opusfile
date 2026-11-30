@@ -1597,6 +1597,93 @@ int op_current_link(const OggOpusFile *_of) OP_ARG_NONNULL(1);
                        links.*/
 opus_int32 op_bitrate(const OggOpusFile *_of,int _li) OP_ARG_NONNULL(1);
 
+/**A flag for OpusLinkBitrateInfo::flags indicating that no playable duration
+    could be established for the link (or for the stream as a whole).
+   When this flag is set, OpusLinkBitrateInfo::playable_samples,
+    OpusLinkBitrateInfo::mux_bitrate, and
+    OpusLinkBitrateInfo::audio_bitrate are all -1, while the raw byte counts
+    remain valid.*/
+#define OP_BITRATE_INFO_NO_DURATION (1)
+
+/**Detailed byte and bitrate accounting for one link of a (possibly-chained)
+    Ogg Opus stream, or for the stream as a whole.
+   All byte counts are attributed to a single link, and the counts are
+    internally consistent:
+   <pre>file_bytes == mux_overhead_bytes + audio_packet_bytes</pre>
+   Likewise, for whole-stream statistics, each count is the sum of the
+    corresponding counts from every link.
+   The bitrates may be recomputed from the raw counts:
+   <pre>mux_bitrate   == mux_overhead_bytes*8*48000/playable_samples
+audio_bitrate == audio_packet_bytes*8*48000/playable_samples</pre>*/
+typedef struct OpusLinkBitrateInfo OpusLinkBitrateInfo;
+
+struct OpusLinkBitrateInfo{
+  /**The number of bytes occupied by the link (or the whole stream).
+     This includes every page header, every page body, and any non-page
+      bytes in the region, and matches op_raw_total() for the same link
+      index.*/
+  opus_int64 file_bytes;
+  /**The multiplexing overhead, in bytes: everything in #file_bytes that is
+      not an audio data packet (OpusHead/OpusTags metadata pages, Ogg page
+      headers and segment tables, other multiplexed logical streams, packets
+      that span pages but never complete, and any non-page bytes).
+      Header packets are never counted as audio payload.*/
+  opus_int64 mux_overhead_bytes;
+  /**The number of bytes in completed Opus audio data packets from the
+      logical stream selected for playback in this link, counting each
+      complete packet exactly once even when its body spans several Ogg
+      pages.
+      Cross-page (continued) packets are attributed to the link that owns
+      their serial number, never split across links.*/
+  opus_int64 audio_packet_bytes;
+  /**The number of playable output samples (at 48 kHz) from this link, after
+      pre-skip and end-trimming have been applied, matching op_pcm_total()
+      for the same link index.
+     This is -1 if no playable duration could be established; the raw byte
+      counts above are still valid in that case.*/
+  ogg_int64_t playable_samples;
+  /**The multiplexing bitrate, in bits per second, computed from
+      #mux_overhead_bytes and #playable_samples.
+     This is -1 if #playable_samples is unknown or zero.*/
+  opus_int32 mux_bitrate;
+  /**The audio payload bitrate, in bits per second, computed from
+      #audio_packet_bytes and #playable_samples.
+     This is -1 if #playable_samples is unknown or zero.*/
+  opus_int32 audio_bitrate;
+  /**A bitfield of flags.
+     Currently this is either 0, or #OP_BITRATE_INFO_NO_DURATION.*/
+  int         flags;
+};
+
+/**Compute detailed, per-link byte and bitrate accounting for a (possibly
+    chained) Ogg Opus stream, separating the Ogg multiplexing overhead from
+    the encoded audio payload.
+   Unlike op_bitrate(), which only reports a single average over the whole
+    link, this lets an application tell whether a link's average rate is
+    dominated by container overhead or by encoded audio.
+   The statistics are collected by scanning the physical stream, so the
+    stream must be seekable.
+   The scan uses private working state and restores the read position and all
+    playback state (including the values reported by op_bitrate_instant())
+    afterwards, so calling this function never changes decoding, seeking, or
+    any other query.
+   \param _of The \c OggOpusFile from which to retrieve the statistics.
+   \param _li The index of the link whose statistics should be computed.
+              Use a negative number to get the statistics for the whole stream;
+               in that case every count is the sum of the corresponding
+               per-link counts, and the bitrates are computed from the summed
+               counts.
+   \param _info Returns the requested statistics.
+   \return 0 on success, or a negative value on error.
+   \retval #OP_ENOSEEK The stream was not seekable.
+   \retval #OP_EINVAL The stream was only partially open, or \a _li was not
+                       less than the number of links.
+   \retval #OP_EREAD  An underlying read or seek operation failed.
+   \retval #OP_EFAULT An internal library error or memory allocation
+                       failure occurred.*/
+int op_link_bitrate_info(const OggOpusFile *_of,int _li,
+ OpusLinkBitrateInfo *_info) OP_ARG_NONNULL(1) OP_ARG_NONNULL(3);
+
 /**Compute the instantaneous bitrate, measured as the ratio of bits to playable
     samples decoded since a) the last call to op_bitrate_instant(), b) the last
     seek, or c) the start of playback, whichever was most recent.
